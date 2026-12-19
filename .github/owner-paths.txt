@@ -1,0 +1,15 @@
+# Paths in the owner's lane (rdtrevino/studio-team RULES.md section 1). The Release Manager's guard
+# (rdtrevino/studio-team, tools/guard.py) fails a pull request that touches one unless it carries the owner-ok label.
+# Release Manager adds that label only on the owner's yes in Orca. One glob per line; * also matches across folders.
+# Migration SQL that drops or deletes data is caught separately. Changing this file is itself in the owner's lane.
+.github/owner-paths.txt
+LICENSE*
+*stripe*
+*checkout*
+*payment*
+*licence*
+TERMS*
+PRIVACY*
+EULA*
+DPA*
+legal/*
