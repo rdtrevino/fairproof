@@ -4,6 +4,8 @@ Compare selection rates in a CSV of automated decisions. The command runs locall
 and prints results to standard output. It makes no network calls and collects no
 telemetry.
 
+Nothing here is legal advice, and FairProof makes no compliance claim until a lawyer has reviewed its wording.
+
 ## Run
 
 From this checkout with Python 3.10 or later in a virtual environment, run
@@ -41,11 +43,14 @@ intersections. With region and channel, this includes region-by-channel pairs.
 - **N, selected and rate** give the number of decisions, the number selected and
   the fraction selected. Groups below `--min-cell` (default 5) appear as
   `suppressed` with no counts or statistics. They cannot serve as references.
-  Group names remain visible and totals can reveal small counts by subtraction.
+  Complementary suppression hides every subtotal containing a small intersection
+  before choosing references. For example, if A/phone is small, both A and phone
+  totals are hidden so subtraction within the report cannot reveal A/phone.
+  Group names remain visible. Separate runs or external totals can reveal counts.
 - **Impact ratio** divides the group's rate by the highest eligible rate in the
   same breakdown. Ties use the first group in lexicographic order. If all eligible
   rates are zero, the ratio and flag are undefined.
-- **Four-fifths flag** uses the unrounded ratio. Below 0.8, the result reads
+- **Four-fifths flag** applies only to comparisons and uses the unrounded ratio. Below 0.8, the result reads
   “on this data, these tests found a gap of this size”. At or above 0.8, it reads
   “on this data, these tests did not find a gap of this size”. This describes
   an observed rate more than 20% lower than the reference. The flag does not

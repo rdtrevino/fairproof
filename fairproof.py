@@ -49,12 +49,12 @@ def ratio_interval(cell, reference, rng):
     return np.quantile(ratios, [0.025, 0.975]).tolist()
 
 
-def compare(columns, cells, minimum, rng):
+def compare(columns, cells, suppressed, rng):
     # Sort before max so tied rates have a stable reference across file orders.
     keys = sorted(cells)
     rates = {
         key: Fraction(cells[key][1], sum(cells[key]))
-        for key in keys if sum(cells[key]) >= minimum
+        for key in keys if key not in suppressed
     }
     ref = max(rates, key=rates.get, default=None)
     for key in keys:
@@ -65,7 +65,7 @@ def compare(columns, cells, minimum, rng):
 
         cell = cells[key]
         ratio = rates[key] / rates[ref] if rates[ref] else None
-        flag = ratio < Fraction(4, 5) if ratio is not None else None
+        flag = ratio < Fraction(4, 5) if key != ref and ratio is not None else None
         p_value = interval = uncertainty = result = None
         if key != ref:
             p_value = float(fisher_exact([cell, cells[ref]], alternative="two-sided").pvalue)
@@ -94,14 +94,23 @@ def compare(columns, cells, minimum, rng):
 
 def analyze(counts, groups, minimum):
     rng = np.random.default_rng(42)
+    # Hide every subtotal containing a small full intersection, so no
+    # published count depends on the decisions in that intersection.
+    totals = Counter()
+    for (values, _), n in counts.items():
+        totals[values] += n
+    small = {values for values, n in totals.items() if n < minimum}
     for size in range(1, len(groups) + 1):
         for indexes in combinations(range(len(groups)), size):
             columns = [groups[i] for i in indexes]
             cells = {}
+            suppressed = set()
             for (values, selected), n in counts.items():
                 key = tuple(values[i] for i in indexes)
+                if values in small:
+                    suppressed.add(key)
                 cells.setdefault(key, [0, 0])[selected] += n
-            yield from compare(columns, cells, minimum, rng)
+            yield from compare(columns, cells, suppressed, rng)
 
 
 def label(group):
@@ -157,3 +166,7 @@ def main(argv=None):
         print(json.dumps(rows, allow_nan=False, indent=2))
     else:
         print_table(rows)
+
+
+if __name__ == "__main__":
+    main()

@@ -43,7 +43,7 @@ class CliTests(unittest.TestCase):
                             + sample("C", 100, 100))
         self.assertIs(a["four_fifths_flag"], True)
         self.assertIs(b["four_fifths_flag"], False)
-        self.assertIs(c["four_fifths_flag"], False)
+        self.assertIsNone(c["four_fifths_flag"])
         self.assertIn("on this data, these tests found a gap of this size", a["result"])
         self.assertIn("did not find a gap of this size", b["result"])
 
@@ -54,6 +54,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(b["reference"], {"g": "B"})
         self.assertEqual(self.rows(data, "--min-cell", "6")[1]["status"], "suppressed")
         self.assertIn("suppressed", self.invoke("g,y\n" + data))
+
+    def test_small_intersection_cannot_be_recovered_by_subtraction(self):
+        data = "g,c,y\n" + sample("A,web", 5, 7)
+        data += sample("B,web", 3, 6) + sample("B,phone", 4, 6)
+        args = ("--group", "c", "--json")
+        report = self.invoke(data + sample("A,phone", 0, 3), *args)
+        # Changing both hidden counts leaves the entire report unchanged.
+        self.assertEqual(report, self.invoke(data + sample("A,phone", 2, 4), *args))
+        rows = json.loads(report)
+        for group in ({"g": "A"}, {"c": "phone"}, {"g": "A", "c": "phone"}):
+            self.assertIn({"group": group, "status": "suppressed"}, rows)
+        web = next(r for r in rows if r["group"] == {"c": "web"})
+        self.assertEqual((web["selected"], web["count"]), (8, 13))
 
     def test_all_intersections_get_their_own_reference(self):
         csv = "g,site,team,y\n" + sample("A,X,t", 4, 5) + sample("B,X,t", 3, 5)
