@@ -77,3 +77,9 @@ They cannot establish the cause of a gap, rule out a gap or determine whether
 a decision process meets legal requirements.
 
 Run `python -m unittest -v` to execute the tests.
+
+In short: `pip install -e .`, then `fairproof run <file.csv> --outcome <column> --group <column>`.
+
+## Licence
+
+FairProof is released under the MIT licence; see [LICENSE](LICENSE).
