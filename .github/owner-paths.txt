@@ -7,7 +7,7 @@ LICENSE*
 *stripe*
 *checkout*
 *payment*
-*licence*
+LICENCE*
 TERMS*
 PRIVACY*
 EULA*
