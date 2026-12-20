@@ -4,6 +4,9 @@ Compare selection rates in a CSV of automated decisions. The command runs locall
 and prints results to standard output. It makes no network calls and collects no
 telemetry.
 
+New to FairProof? [docs/QUICKSTART.md](docs/QUICKSTART.md) goes from install to
+reading each column on a synthetic hiring example.
+
 Nothing here is legal advice, and FairProof makes no compliance claim until a lawyer has reviewed its wording.
 
 ## Run
