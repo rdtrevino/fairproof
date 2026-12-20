@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fairproof"
+version = "0.1.0"
+description = "Local small-sample selection rate comparisons from CSV files"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.23", "scipy>=1.10"]
+
+[project.scripts]
+fairproof = "fairproof:main"
+
+[tool.setuptools]
+py-modules = ["fairproof"]
