@@ -71,17 +71,60 @@ intersections. With region and channel, this includes region-by-channel pairs.
 For example, A had 2 of 5 selected and B had 4 of 5. The ratio of 0.5 triggers
 the flag. The interval spans about 0.16 to 1.46, so the data also support equal
 rates. The reference has no comparison against itself. Dashes indicate unavailable
-values. Use `--json` for an array of rows with numeric values, `null` for
-unavailable comparisons and only `group` and `status` for suppressed rows.
+values. Use `--json` to print a JSON report, or `--out report.json` to write it
+to a file (one or the other, not both). The report holds `schema_version`,
+`tool_version`, the `outcome`, `groups` and `min_cell` used, and `rows`: numeric
+values, `null` for unavailable comparisons and only `group` and `status` for
+suppressed rows. It is written in one canonical form (sorted keys, no spaces,
+UTF-8), so the same results always give the same bytes.
 
 These comparisons assume independent decisions. They do not adjust for other
 factors, choosing the reference from the data or running multiple comparisons.
 They cannot establish the cause of a gap, rule out a gap or determine whether
 a decision process meets legal requirements.
 
-Run `python -m unittest -v` to execute the tests.
-
 In short: `pip install -e .`, then `fairproof run <file.csv> --outcome <column> --group <column>`.
+
+## Signed reports
+
+A signature lets a reader check who issued a report and that it has not been
+changed since it was signed. It says nothing about the model or the decisions
+behind the data, and nothing about any legal requirement.
+
+Signing needs an optional extra: `pip install -e ".[sign]"` from this checkout.
+Without it, `keygen`, `sign` and `verify` stop with a message naming the extra;
+`run` works as before.
+
+```sh
+fairproof keygen --out keys
+fairproof run decisions.csv --outcome selected --group region --out report.json
+fairproof sign report.json --key keys/private.pem
+fairproof verify report.json --sig report.json.sig --pubkey keys/public.pem
+```
+
+- `keygen` writes an Ed25519 key pair, `private.pem` and `public.pem`, and prints
+  the key fingerprint (the SHA-256 of the raw 32-byte public key, in hex). It
+  never replaces an existing file. On Linux and macOS `private.pem` is readable
+  only by you; on Windows it takes the folder's permissions, so keep it in a
+  folder only you can read. The private key is not encrypted: anyone with the
+  file can sign as you. Keep it out of version control (this repository ignores
+  `*.pem` and `*.key`).
+- `sign` accepts only a schema 1 report in the canonical form that `--out`
+  writes, signs its exact bytes, and writes `report.json.sig` with the signature
+  and the key fingerprint. It never replaces an existing signature file.
+- `verify` exits 0 and prints `valid, issued by key <fingerprint>` when the
+  signature matches. It exits 1 if the report was edited or the public key is
+  not the one that signed it, and 2 if a file is missing or malformed, including
+  when the signature matches bytes that are not a canonical schema 1 report.
+
+Check the fingerprint against one you got from the issuer some other way: a
+signature only shows which key signed, not who holds that key. FairProof has
+not yet published an issuing key, so no report is signed by FairProof yet.
+
+## Tests
+
+Run `python -m unittest -v` to execute the tests. Signing tests are skipped
+unless the `sign` extra is installed.
 
 ## Licence
 
