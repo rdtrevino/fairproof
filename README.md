@@ -72,11 +72,11 @@ For example, A had 2 of 5 selected and B had 4 of 5. The ratio of 0.5 triggers
 the flag. The interval spans about 0.16 to 1.46, so the data also support equal
 rates. The reference has no comparison against itself. Dashes indicate unavailable
 values. Use `--json` to print a JSON report, or `--out report.json` to write it
-to a file. The report holds `schema_version`, `tool_version`, the `outcome`,
-`groups` and `min_cell` used, and `rows`: numeric values, `null` for
-unavailable comparisons and only `group` and `status` for suppressed rows. It is
-written in one canonical form (sorted keys, no spaces, UTF-8), so the same
-results always give the same bytes.
+to a file (one or the other, not both). The report holds `schema_version`,
+`tool_version`, the `outcome`, `groups` and `min_cell` used, and `rows`: numeric
+values, `null` for unavailable comparisons and only `group` and `status` for
+suppressed rows. It is written in one canonical form (sorted keys, no spaces,
+UTF-8), so the same results always give the same bytes.
 
 These comparisons assume independent decisions. They do not adjust for other
 factors, choosing the reference from the data or running multiple comparisons.
@@ -109,12 +109,13 @@ fairproof verify report.json --sig report.json.sig --pubkey keys/public.pem
   folder only you can read. The private key is not encrypted: anyone with the
   file can sign as you. Keep it out of version control (this repository ignores
   `*.pem` and `*.key`).
-- `sign` accepts only a report in the canonical form that `--out` writes, signs
-  its exact bytes, and writes `report.json.sig` with the signature and the key
-  fingerprint. It never replaces an existing signature file.
+- `sign` accepts only a schema 1 report in the canonical form that `--out`
+  writes, signs its exact bytes, and writes `report.json.sig` with the signature
+  and the key fingerprint. It never replaces an existing signature file.
 - `verify` exits 0 and prints `valid, issued by key <fingerprint>` when the
   signature matches. It exits 1 if the report was edited or the public key is
-  not the one that signed it, and 2 if a file is missing or malformed.
+  not the one that signed it, and 2 if a file is missing or malformed, including
+  when the signature matches bytes that are not a canonical schema 1 report.
 
 Check the fingerprint against one you got from the issuer some other way: a
 signature only shows which key signed, not who holds that key. FairProof has

@@ -7,8 +7,10 @@ import csv
 import hashlib
 import json
 import os
+import re
 import sys
 from collections import Counter
+from contextlib import suppress
 from fractions import Fraction
 from itertools import combinations
 from pathlib import Path
@@ -20,6 +22,10 @@ __version__ = "0.2.0"
 SCHEMA_VERSION = 1
 SIGNATURE_FORMAT = "fairproof-signature-1"
 INSTALL_SIGN = "signing needs the optional extra: pip install 'fairproof[sign]'"
+REPORT_FIELDS = ("schema_version", "tool", "tool_version", "outcome", "groups",
+                 "min_cell", "rows")
+ROW_STATUSES = ("reference", "comparison", "suppressed")
+FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 
 
 def read_decisions(path, outcome, groups):
@@ -161,6 +167,52 @@ def canonical(value):
     return text.encode("utf-8") + b"\n"
 
 
+def reject_constant(name):
+    raise ValueError(f"{name} is not allowed in JSON")
+
+
+def load_json(data):
+    """Parse strict UTF-8 JSON and return (value, its canonical bytes).
+
+    Raises ValueError for anything else: NaN or Infinity, numbers too large for
+    a double, lone surrogates, or nesting deeper than Python can follow.
+    """
+    try:
+        value = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+        return value, canonical(value)
+    except UnicodeEncodeError:
+        raise ValueError("lone surrogate in a string") from None
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
+def report_problem(report):
+    """Say why report is not a schema 1 FairProof report, or return None."""
+    if not isinstance(report, dict):
+        return "expected a JSON object"
+    version = report.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        return f"schema_version must be the integer {SCHEMA_VERSION}"
+    if sorted(report) != sorted(REPORT_FIELDS):
+        return "expected exactly the fields " + ", ".join(REPORT_FIELDS)
+    groups, min_cell, rows = report["groups"], report["min_cell"], report["rows"]
+    if report["tool"] != "fairproof":
+        return 'tool must be "fairproof"'
+    if not isinstance(report["tool_version"], str) or not isinstance(report["outcome"], str):
+        return "tool_version and outcome must be strings"
+    if not isinstance(groups, list) or not groups or not all(isinstance(g, str) for g in groups):
+        return "groups must be a nonempty list of strings"
+    if type(min_cell) is not int or min_cell < 1:
+        return "min_cell must be an integer of at least 1"
+    if not isinstance(rows, list):
+        return "rows must be a list"
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("status") not in ROW_STATUSES
+                or not isinstance(row.get("group"), dict)):
+            return "each row needs a group object and a known status"
+    return None
+
+
 def build_report(rows, outcome, groups, min_cell):
     return {
         "schema_version": SCHEMA_VERSION,
@@ -180,12 +232,12 @@ def fail(code, message):
 
 def load_crypto():
     try:
-        from cryptography.exceptions import InvalidSignature
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ed25519
     except ImportError:
         fail(2, INSTALL_SIGN)
-    return InvalidSignature, serialization, ed25519
+    return InvalidSignature, UnsupportedAlgorithm, serialization, ed25519
 
 
 def fingerprint(public_key, serialization):
@@ -193,17 +245,29 @@ def fingerprint(public_key, serialization):
     return hashlib.sha256(raw).hexdigest()
 
 
-def write_new(path, data, mode=0o644):
-    """Create path with data; never replace an existing file."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+def write_new(path, data, mode=0o644, undo=None):
+    """Create path with data; never replace an existing file or follow a link.
+
+    On failure, remove the partly written file, and the file undo if given.
+    """
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
     try:
         fd = os.open(path, flags, mode)
-    except FileExistsError:
-        fail(2, f"refusing to overwrite {path}")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(path)
+            raise
     except OSError as exc:
-        fail(2, f"cannot write {path}: {exc.strerror}")
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
+        if undo is not None:
+            with suppress(OSError):
+                os.unlink(undo)
+        if isinstance(exc, FileExistsError):
+            fail(2, f"refusing to overwrite {path}")
+        fail(2, f"cannot write {path}: {exc.strerror or exc}")
 
 
 def read_bytes(path, what):
@@ -214,10 +278,10 @@ def read_bytes(path, what):
 
 
 def keygen(args):
-    _, serialization, ed25519 = load_crypto()
+    _, _, serialization, ed25519 = load_crypto()
     private_path, public_path = args.out / "private.pem", args.out / "public.pem"
     for path in (private_path, public_path):
-        if path.exists():
+        if os.path.lexists(path):
             fail(2, f"refusing to overwrite {path}")
     try:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -228,28 +292,31 @@ def keygen(args):
     write_new(private_path, key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption()), mode=0o600)
+    # A key pair is written whole or not at all.
     write_new(public_path, public_key.public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
+        undo=private_path)
     print(f"wrote {private_path} (keep this file private) and {public_path}")
     print(f"key fingerprint {fingerprint(public_key, serialization)}")
 
 
 def sign(args):
-    _, serialization, ed25519 = load_crypto()
+    _, unsupported, serialization, ed25519 = load_crypto()
     data = read_bytes(args.report, "report")
     try:
-        report = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        fail(2, f"malformed report {args.report}: not UTF-8 JSON")
-    if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
-        fail(2, f"malformed report {args.report}: not a FairProof report "
-                f"(schema_version {SCHEMA_VERSION})")
-    if canonical(report) != data:
+        report, text = load_json(data)
+    except ValueError as exc:
+        fail(2, f"malformed report {args.report}: not strict UTF-8 JSON ({exc})")
+    problem = report_problem(report)
+    if problem:
+        fail(2, f"malformed report {args.report}: not a FairProof schema "
+                f"{SCHEMA_VERSION} report ({problem})")
+    if text != data:
         fail(2, f"report {args.report} is not in canonical form; "
                 "write it with fairproof run ... --out <file>")
     try:
         key = serialization.load_pem_private_key(read_bytes(args.key, "key"), password=None)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, unsupported):
         key = None
     if not isinstance(key, ed25519.Ed25519PrivateKey):
         fail(2, f"malformed private key {args.key}: expected an unencrypted Ed25519 PEM key")
@@ -266,25 +333,34 @@ def sign(args):
 
 
 def verify(args):
-    invalid_signature, serialization, ed25519 = load_crypto()
+    invalid_signature, unsupported, serialization, ed25519 = load_crypto()
     data = read_bytes(args.report, "report")
+    # Every message below is fixed text: nothing from the signature file is printed.
     try:
-        record = json.loads(read_bytes(args.sig, "signature file").decode("utf-8"))
+        record, _ = load_json(read_bytes(args.sig, "signature file"))
         if not isinstance(record, dict) or record.get("format") != SIGNATURE_FORMAT:
             raise ValueError(f"expected format {SIGNATURE_FORMAT}")
         if record.get("algorithm") != "ed25519":
             raise ValueError("expected algorithm ed25519")
         claimed = record.get("key_fingerprint")
-        if not isinstance(claimed, str):
-            raise ValueError("missing key_fingerprint")
-        signature = base64.b64decode(record.get("signature", ""), validate=True)
+        if not isinstance(claimed, str) or not FINGERPRINT.fullmatch(claimed):
+            raise ValueError("key_fingerprint must be 64 lowercase hex characters")
+        encoded = record.get("signature")
+        if not isinstance(encoded, str):
+            raise ValueError("missing signature")
+        try:
+            signature = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("signature is not base64") from None
+        if base64.b64encode(signature).decode("ascii") != encoded:
+            raise ValueError("signature is not canonical base64")
         if len(signature) != 64:
             raise ValueError("signature must be 64 bytes")
-    except (UnicodeDecodeError, ValueError, TypeError, binascii.Error) as exc:
+    except ValueError as exc:
         fail(2, f"malformed signature file {args.sig}: {exc}")
     try:
         public_key = serialization.load_pem_public_key(read_bytes(args.pubkey, "public key"))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, unsupported):
         public_key = None
     if not isinstance(public_key, ed25519.Ed25519PublicKey):
         fail(2, f"malformed public key {args.pubkey}: expected an Ed25519 PEM public key")
@@ -297,6 +373,14 @@ def verify(args):
     except invalid_signature:
         fail(1, "invalid: the report was edited after signing, "
                 "or the signature file was altered")
+    # The key signed these bytes; check they are a report before calling it one.
+    try:
+        report, text = load_json(data)
+    except ValueError:
+        report = text = None
+    if text != data or report_problem(report):
+        fail(2, f"malformed report {args.report}: the signature matches, but the bytes "
+                f"are not a canonical FairProof schema {SCHEMA_VERSION} report")
     print(f"valid, issued by key {actual}")
 
 
@@ -342,10 +426,11 @@ def main(argv=None):
                             help="repeat for intersections")
     run_parser.add_argument("--min-cell", type=int, default=5,
                             help="minimum group size (default 5)")
-    run_parser.add_argument("--json", action="store_true",
-                            help="print the canonical JSON report")
-    run_parser.add_argument("--out", type=Path,
-                            help="write the canonical JSON report to this file")
+    report_output = run_parser.add_mutually_exclusive_group()
+    report_output.add_argument("--json", action="store_true",
+                               help="print the canonical JSON report")
+    report_output.add_argument("--out", type=Path,
+                               help="write the canonical JSON report to this file")
 
     keygen_parser = commands.add_parser("keygen", help="make an Ed25519 key pair")
     keygen_parser.add_argument("--out", type=Path, required=True,

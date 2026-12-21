@@ -20,8 +20,8 @@ fairproof --help
 
 `pip install -e .` installs the `fairproof` command and its two dependencies,
 NumPy and SciPy (`pyproject.toml`). `fairproof --help` should print
-`usage: fairproof [-h] {run} ...`. To run the test suite, use
-`python -m unittest -v`.
+`usage: fairproof [-h] [--version] {run,keygen,sign,verify} ...`. To run the
+test suite, use `python -m unittest -v`.
 
 ## 2. Shape your CSV
 

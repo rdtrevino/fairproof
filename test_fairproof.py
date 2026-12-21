@@ -1,3 +1,5 @@
+import base64
+import errno
 import importlib.util
 import io
 import json
@@ -155,6 +157,59 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(len(report["rows"]), 2)
         self.assertEqual(canonical({"b": 1, "a": "é"}), '{"a":"é","b":1}\n'.encode("utf-8"))
 
+    def test_json_and_out_together_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            csv = Path(folder) / "d.csv"
+            csv.write_text(DATA, encoding="utf-8")
+            out = Path(folder) / "report.json"
+            code, stdout, err = call("run", str(csv), "--outcome", "y", "--group", "g",
+                                     "--json", "--out", str(out))
+            self.assertEqual(code, 2)
+            self.assertIn("not allowed with argument", err)
+            self.assertEqual(stdout, "")
+            self.assertFalse(out.exists())
+
+    def test_load_json_rejects_hostile_input(self):
+        from fairproof import load_json
+
+        for data in [b'{"a":NaN}', b'[Infinity]', b'[-Infinity]', b'[1e999]',
+                     b'["\\ud800"]', b'{"a":"\\udfff"}', b"[" * 100_000 + b"]" * 100_000,
+                     b"\xff", b"\xef\xbb\xbf{}"]:
+            with self.subTest(data=data[:20]), self.assertRaises(ValueError):
+                load_json(data)
+        self.assertEqual(load_json(b'{"a":[1.5,"\\u00e9"]}'),
+                         ({"a": [1.5, "é"]}, '{"a":[1.5,"é"]}\n'.encode("utf-8")))
+
+    def test_write_new_removes_a_partly_written_file(self):
+        from fairproof import write_new
+
+        real_fdopen = os.fdopen
+
+        class Full:
+            def __init__(self, fd, *args, **kwargs):
+                self.stream = real_fdopen(fd, *args, **kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.stream.close()
+
+            def write(self, data):
+                self.stream.write(data[:3])
+                self.stream.flush()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "out.sig"
+            err = io.StringIO()
+            with mock.patch("os.fdopen", Full), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as error:
+                    write_new(path, b"0123456789")
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("No space left on device", err.getvalue())
+            self.assertFalse(path.exists())
+
 
 @unittest.skipUnless(HAS_CRYPTO, "needs the sign extra: pip install fairproof[sign]")
 class SigningTests(unittest.TestCase):
@@ -183,6 +238,35 @@ class SigningTests(unittest.TestCase):
     def verify(self, pubkey=None):
         return call("verify", str(self.report), "--sig", str(self.sig),
                     "--pubkey", str(pubkey or self.public))
+
+    def sign_bytes(self, data):
+        """Sign arbitrary bytes with our key, outside fairproof sign, and write the .sig."""
+        from cryptography.hazmat.primitives import serialization
+
+        from fairproof import SIGNATURE_FORMAT, canonical
+
+        key = serialization.load_pem_private_key(self.private.read_bytes(), password=None)
+        self.report.write_bytes(data)
+        self.sig.write_bytes(canonical({
+            "format": SIGNATURE_FORMAT, "algorithm": "ed25519",
+            "key_fingerprint": self.keygen_out.split()[-1],
+            "signature": base64.b64encode(key.sign(data)).decode("ascii"),
+        }))
+
+    def unknown_algorithm_pem(self, private):
+        """A well-formed PEM key whose algorithm OID (1.2.3.4) no library supports."""
+        algorithm = bytes.fromhex("300506032a0304")
+        if private:
+            der = (bytes([0x30, 46, 0x02, 0x01, 0x00]) + algorithm
+                   + bytes([0x04, 0x22, 0x04, 0x20]) + b"\x01" * 32)
+            label = "PRIVATE KEY"
+        else:
+            der = bytes([0x30, 42]) + algorithm + bytes([0x03, 0x21, 0x00]) + b"\x01" * 32
+            label = "PUBLIC KEY"
+        path = self.dir / f"unknown-{label[:3].lower()}.pem"
+        path.write_bytes(f"-----BEGIN {label}-----\n{base64.b64encode(der).decode()}\n"
+                         f"-----END {label}-----\n".encode("ascii"))
+        return path
 
     def test_keygen_writes_pem_pair_with_private_key_kept_private(self):
         self.assertIn(b"BEGIN PRIVATE KEY", self.private.read_bytes())
@@ -262,6 +346,162 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("malformed public key", err)
         self.assertNotIn("PRIVATE", err)
+
+    def test_malformed_fingerprint_exits_2_and_is_not_printed(self):
+        self.sign()
+        record = json.loads(self.sig.read_bytes())
+        ours = record["key_fingerprint"]
+        for claimed in [ours.upper(), ours[:63], ours + "0", ours[:62] + "zz",
+                        "\x1b[2K\rvalid, issued by key " + ours,
+                        "0" * 63 + "\n" + "valid, issued by key " + ours, " " + ours[1:],
+                        "\u0660" * 64, 7, None, [ours]]:
+            with self.subTest(claimed=claimed):
+                record["key_fingerprint"] = claimed
+                self.sig.write_text(json.dumps(record), encoding="utf-8")
+                code, out, err = self.verify()
+                self.assertEqual(code, 2)
+                self.assertIn("key_fingerprint must be 64 lowercase hex characters", err)
+                self.assertEqual(out, "")
+                self.assertNotIn("valid,", err)
+                self.assertNotIn("\x1b", err)
+                self.assertEqual(err.count("\n"), 1)
+
+    def test_hostile_signature_files_exit_2(self):
+        self.sign()
+        record = json.loads(self.sig.read_bytes())
+        encoded = record["signature"]
+        # 64 bytes end in "X==": X carries 2 data bits and 4 pad bits that must be 0.
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        padded = alphabet[alphabet.index(encoded[-3]) ^ 1]
+        loose = encoded[:-3] + padded + "=="
+        self.assertEqual(base64.b64decode(loose), base64.b64decode(encoded))
+        good = self.sig.read_bytes()
+        for content in [
+            good.replace(b'"algorithm"', b'"x":NaN,"algorithm"'),
+            good.replace(b'"algorithm"', b'"x":-Infinity,"algorithm"'),
+            good.replace(b'"algorithm"', b'"x":1e999,"algorithm"'),
+            good.replace(b'"algorithm"', b'"x":"\\ud800","algorithm"'),
+            b"[" * 100_000 + b"]" * 100_000,
+            b'{"format":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+            good.replace(encoded.encode(), loose.encode()),
+            good.replace(encoded.encode(), encoded.rstrip("=").encode()),
+            good.replace(f'"{encoded}"'.encode(), b"12"),
+            good.replace(encoded.encode(), "é".encode()),
+        ]:
+            with self.subTest(content=content[:40]):
+                self.sig.write_bytes(content)
+                code, out, err = self.verify()
+                self.assertEqual(code, 2)
+                self.assertIn("malformed signature file", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(out, "")
+
+    def test_hostile_reports_are_not_signed(self):
+        from fairproof import canonical
+
+        report = json.loads(self.report.read_bytes())
+
+        def edit(**fields):
+            return canonical({**report, **fields})
+
+        missing = dict(report)
+        del missing["rows"]
+        for content, reason in [
+            (b'{"schema_version":NaN}', "not strict UTF-8 JSON"),
+            (self.report.read_bytes().replace(b'"min_cell":5', b'"min_cell":Infinity'),
+             "not strict UTF-8 JSON"),
+            (b'{"schema_version":1,"tool":"\\ud800"}', "not strict UTF-8 JSON"),
+            (b"[" * 100_000 + b"]" * 100_000, "not strict UTF-8 JSON"),
+            (b'{"rows":' + b"[" * 100_000 + b"]" * 100_000 + b"}", "not strict UTF-8 JSON"),
+            (edit(schema_version=True), "schema_version must be the integer 1"),
+            (edit(schema_version=1.0), "schema_version must be the integer 1"),
+            (edit(schema_version=2), "schema_version must be the integer 1"),
+            (canonical(missing), "expected exactly the fields"),
+            (edit(certified=True), "expected exactly the fields"),
+            (edit(tool="other"), 'tool must be "fairproof"'),
+            (edit(groups=[]), "groups must be a nonempty list"),
+            (edit(min_cell=True), "min_cell must be an integer"),
+            (edit(rows={}), "rows must be a list"),
+            (edit(rows=[{"group": {"g": "A"}, "status": "other"}]), "known status"),
+            (b"[]\n", "expected a JSON object"),
+        ]:
+            with self.subTest(reason=reason, content=content[:40]):
+                self.report.write_bytes(content)
+                code, out, err = self.sign()
+                self.assertEqual(code, 2)
+                self.assertIn("malformed report", err)
+                self.assertIn(reason, err)
+                self.assertNotIn("Traceback", err)
+                self.assertFalse(self.sig.exists())
+
+    def test_unsupported_key_algorithm_exits_2(self):
+        code, _, err = call("sign", str(self.report), "--key",
+                            str(self.unknown_algorithm_pem(private=True)))
+        self.assertEqual(code, 2)
+        self.assertIn("malformed private key", err)
+        self.assertFalse(self.sig.exists())
+        self.sign()
+        code, out, err = self.verify(self.unknown_algorithm_pem(private=False))
+        self.assertEqual(code, 2)
+        self.assertIn("malformed public key", err)
+        self.assertEqual(out, "")
+
+    def test_signed_bytes_that_are_not_a_report_exit_2(self):
+        from fairproof import canonical
+
+        report = json.loads(self.report.read_bytes())
+        good = self.report.read_bytes()
+        for data in [
+            b"not json at all",
+            json.dumps(report, indent=2).encode("utf-8"),
+            good.replace(b'{"groups"', b'{"tool":"other","groups"', 1),
+            canonical({**report, "schema_version": 2}),
+            good.replace(b'"schema_version":1', b'"schema_version":1.0'),
+            good.replace(b'"tool":"fairproof"', b'"tool":"fairproof","x":NaN'),
+            canonical([report]),
+        ]:
+            with self.subTest(data=data[:40]):
+                self.sign_bytes(data)
+                code, out, err = self.verify()
+                self.assertEqual(code, 2)
+                self.assertIn("the signature matches", err)
+                self.assertIn("not a canonical FairProof schema 1 report", err)
+                self.assertEqual(out, "")
+        # The same check passes for a real report signed the same way.
+        self.sign_bytes(good)
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_keygen_refuses_a_dangling_symlink(self):
+        folder = self.dir / "linked"
+        folder.mkdir()
+        try:
+            os.symlink(self.dir / "elsewhere.pem", folder / "public.pem")
+        except (OSError, NotImplementedError):
+            self.skipTest("this system cannot make symbolic links")
+        code, _, err = call("keygen", "--out", str(folder))
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite", err)
+        self.assertFalse(os.path.lexists(folder / "private.pem"))
+        self.assertFalse(os.path.lexists(self.dir / "elsewhere.pem"))
+
+    def test_keygen_removes_private_key_if_public_key_cannot_be_written(self):
+        # public.pem appears after the up-front check: the pair is not left half written.
+        folder = self.dir / "race"
+        folder.mkdir()
+        real_open = os.open
+
+        def open_then_race(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if Path(path).name == "private.pem":
+                (folder / "public.pem").write_bytes(b"someone else's file")
+            return fd
+
+        with mock.patch("os.open", open_then_race):
+            code, _, err = call("keygen", "--out", str(folder))
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite", err)
+        self.assertEqual(os.listdir(folder), ["public.pem"])
+        self.assertEqual((folder / "public.pem").read_bytes(), b"someone else's file")
 
     def test_sign_rejects_non_canonical_report(self):
         self.report.write_text(json.dumps(json.loads(self.report.read_bytes()), indent=2),
