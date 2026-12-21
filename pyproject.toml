@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fairproof"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Local small-sample selection rate comparisons from CSV files"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.23", "scipy>=1.10"]
+
+[project.optional-dependencies]
+sign = ["cryptography>=42"]
 
 [project.scripts]
 fairproof = "fairproof:main"
 
 [tool.setuptools]
 py-modules = ["fairproof"]
+
+[tool.setuptools.dynamic]
+version = {attr = "fairproof.__version__"}

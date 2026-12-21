@@ -70,8 +70,9 @@ Group                                        N   Selected  Rate    Reference    
 
 The report has three breakdowns: age band alone, source alone, and every
 observed age band by source pair. Each breakdown is compared within itself.
-Add `--json` for the same rows as a JSON array, with `null` where a value is
-unavailable.
+Add `--json` for the same rows in a JSON report, with `null` where a value is
+unavailable, or `--out report.json` to write that report to a file. To sign a
+report, see "Signed reports" in the [README](../README.md#signed-reports).
 
 ## 4. Read each column
 
