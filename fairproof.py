@@ -9,8 +9,11 @@ import json
 import os
 import re
 import sys
+import textwrap
 from collections import Counter
 from contextlib import suppress
+from datetime import datetime, timezone
+from io import BytesIO
 from fractions import Fraction
 from itertools import combinations
 from pathlib import Path
@@ -18,10 +21,11 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import fisher_exact
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 SCHEMA_VERSION = 1
 SIGNATURE_FORMAT = "fairproof-signature-1"
 INSTALL_SIGN = "signing needs the optional extra: pip install 'fairproof[sign]'"
+INSTALL_PDF = "PDF output needs the optional extra: pip install 'fairproof[pdf]'"
 REPORT_FIELDS = ("schema_version", "tool", "tool_version", "outcome", "groups",
                  "min_cell", "rows")
 ROW_STATUSES = ("reference", "comparison", "suppressed")
@@ -133,26 +137,39 @@ def label(group):
     return ", ".join(f"{k!r}={v!r}" for k, v in group.items())
 
 
-def print_table(rows):
-    table = [["Group", "N", "Selected", "Rate", "Reference", "Ratio",
-              "<0.8", "Fisher p", "95% ratio interval", "Note"]]
-    findings = {}
+TABLE_HEADER = ["Group", "N", "Selected", "Rate", "Reference", "Ratio",
+                "<0.8", "Fisher p", "95% ratio interval", "Note"]
+
+
+def table_rows(rows, name=label):
+    """The results table as strings, one list per row, without the header."""
+    table = []
     for row in rows:
-        group = label(row["group"])
+        group = name(row["group"])
         if row["status"] == "suppressed":
             table.append([group, *(["-"] * 8), "suppressed"])
             continue
         ratio, p, interval = row["impact_ratio"], row["p_value"], row["interval"]
-        flag = {True: "yes", False: "no", None: "-"}[row["four_fifths_flag"]]
-        if row["result"]:
-            findings[flag] = row["result"]
+        note = "reference" if row["status"] == "reference" else row["uncertainty"]
+        if note is not None and not isinstance(note, str):
+            raise TypeError("uncertainty must be a string or null")
         table.append([
             group, str(row["count"]), str(row["selected"]), f"{row['rate']:.2%}",
-            label(row["reference"]), "-" if ratio is None else f"{ratio:.4g}", flag,
+            name(row["reference"]), "-" if ratio is None else f"{ratio:.4g}",
+            {True: "yes", False: "no", None: "-"}[row["four_fifths_flag"]],
             "-" if p is None else f"{p:.4g}",
             "-" if interval is None else f"[{interval[0]:.4g}, {interval[1]:.4g}]",
-            "reference" if row["status"] == "reference" else row["uncertainty"] or "",
+            note or "",
         ])
+    return table
+
+
+def print_table(rows):
+    table = [TABLE_HEADER, *table_rows(rows)]
+    findings = {}
+    for row in rows:
+        if row.get("result"):
+            findings[{True: "yes", False: "no"}[row["four_fifths_flag"]]] = row["result"]
     widths = [max(map(len, column)) for column in zip(*table)]
     for line in table:
         print("  ".join(v.ljust(w) for v, w in zip(line, widths)).rstrip())
@@ -314,30 +331,37 @@ def sign(args):
     if text != data:
         fail(2, f"report {args.report} is not in canonical form; "
                 "write it with fairproof run ... --out <file>")
+    key = load_private_key(args.key, unsupported, serialization, ed25519)
+    record = signature_record(key, data, serialization)
+    out = args.out or args.report.with_name(args.report.name + ".sig")
+    write_new(out, canonical(record))
+    print(f"wrote {out}, signed by key {record['key_fingerprint']}")
+
+
+def load_private_key(path, unsupported, serialization, ed25519):
     try:
-        key = serialization.load_pem_private_key(read_bytes(args.key, "key"), password=None)
+        key = serialization.load_pem_private_key(read_bytes(path, "key"), password=None)
     except (ValueError, TypeError, unsupported):
         key = None
     if not isinstance(key, ed25519.Ed25519PrivateKey):
-        fail(2, f"malformed private key {args.key}: expected an unencrypted Ed25519 PEM key")
-    key_fingerprint = fingerprint(key.public_key(), serialization)
-    record = {
+        fail(2, f"malformed private key {path}: expected an unencrypted Ed25519 PEM key")
+    return key
+
+
+def signature_record(key, data, serialization):
+    return {
         "format": SIGNATURE_FORMAT,
         "algorithm": "ed25519",
-        "key_fingerprint": key_fingerprint,
+        "key_fingerprint": fingerprint(key.public_key(), serialization),
         "signature": base64.b64encode(key.sign(data)).decode("ascii"),
     }
-    out = args.out or args.report.with_name(args.report.name + ".sig")
-    write_new(out, canonical(record))
-    print(f"wrote {out}, signed by key {key_fingerprint}")
 
 
-def verify(args):
-    invalid_signature, unsupported, serialization, ed25519 = load_crypto()
-    data = read_bytes(args.report, "report")
+def read_signature(path):
+    """Return (claimed key fingerprint, signature bytes) from a signature file."""
     # Every message below is fixed text: nothing from the signature file is printed.
     try:
-        record, _ = load_json(read_bytes(args.sig, "signature file"))
+        record, _ = load_json(read_bytes(path, "signature file"))
         if not isinstance(record, dict) or record.get("format") != SIGNATURE_FORMAT:
             raise ValueError(f"expected format {SIGNATURE_FORMAT}")
         if record.get("algorithm") != "ed25519":
@@ -357,7 +381,77 @@ def verify(args):
         if len(signature) != 64:
             raise ValueError("signature must be 64 bytes")
     except ValueError as exc:
-        fail(2, f"malformed signature file {args.sig}: {exc}")
+        fail(2, f"malformed signature file {path}: {exc}")
+    return claimed, signature
+
+
+PDF_WHITESPACE = b"\x00\t\n\f\r "
+PDF_SPACE = rb"[\x00\t\n\f\r ]"
+PDF_EOL = rb"(?:\r\n|\r|\n)"
+PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-7]|2\.0)[\r\n]")
+PDF_TAIL = re.compile(rb"[\r\n]startxref" + PDF_SPACE + rb"+(\d{1,10})" + PDF_SPACE
+                      + rb"+%%EOF" + PDF_SPACE + rb"*\Z")
+PDF_XREF = re.compile(rb"xref[\t ]*" + PDF_EOL + rb"0 ([1-9]\d{0,6})[\t ]*" + PDF_EOL)
+PDF_ENTRY = re.compile(rb"(\d{10}) (\d{5}) ([fn])(?: \r| \n|\r\n)")
+PDF_TRAILER = re.compile(rb"trailer" + PDF_SPACE + rb"*<<(.*)>>", re.DOTALL)
+PDF_SIZE = re.compile(rb"/Size" + PDF_SPACE + rb"+(\d{1,10})(?![\d.])")
+
+
+def is_pdf(data):
+    """True only for bytes laid out as a whole, single-revision PDF file.
+
+    FairProof's PDFs come from ReportLab, which writes one cross-reference table
+    and no cross-reference streams, so that is all this accepts: a versioned
+    header; exactly one %%EOF, at the end, with only whitespace after it; a final
+    startxref that points at a line "xref" with one subsection from object 0;
+    20-byte entries, each in-use one pointing at the start of a line
+    "<number> <generation> obj" with an endobj before the next object or the
+    xref; and then a trailer dictionary whose /Size is the number of entries.
+    """
+    if not PDF_HEADER.match(data) or data.count(b"%%EOF") != 1:
+        return False
+    tail = PDF_TAIL.search(data, max(0, len(data) - 1024))
+    if tail is None:
+        return False
+    xref = int(tail.group(1))
+    if not 0 < xref < tail.start() or data[xref - 1] not in b"\r\n":
+        return False
+    table = PDF_XREF.match(data, xref)
+    if table is None:
+        return False
+    size, at = int(table.group(1)), table.end()
+    if at + 20 * size > tail.start():
+        return False
+    places = []
+    for number in range(size):
+        entry = PDF_ENTRY.match(data, at)
+        if entry is None:
+            return False
+        at = entry.end()
+        place, generation, kind = int(entry.group(1)), int(entry.group(2)), entry.group(3)
+        if number == 0 or kind == b"f":
+            if number == 0 and kind != b"f":
+                return False
+            continue
+        if not (0 < place < xref and data[place - 1] in b"\r\n"
+                and data.startswith(b"%d %d obj" % (number, generation), place)):
+            return False
+        places.append(place)
+    # Each object ends before the next one starts (one pass over the bytes).
+    places.sort()
+    for start, end in zip(places, places[1:] + [xref]):
+        if data.find(b"endobj", start, end) == -1:
+            return False
+    trailer = PDF_TRAILER.fullmatch(data[at:tail.start()].strip(PDF_WHITESPACE))
+    if trailer is None:
+        return False
+    return bool(places) and PDF_SIZE.findall(trailer.group(1)) == [b"%d" % size]
+
+
+def verify(args):
+    invalid_signature, unsupported, serialization, ed25519 = load_crypto()
+    data = read_bytes(args.report, "report")
+    claimed, signature = read_signature(args.sig)
     try:
         public_key = serialization.load_pem_public_key(read_bytes(args.pubkey, "public key"))
     except (ValueError, TypeError, unsupported):
@@ -373,15 +467,349 @@ def verify(args):
     except invalid_signature:
         fail(1, "invalid: the report was edited after signing, "
                 "or the signature file was altered")
-    # The key signed these bytes; check they are a report before calling it one.
+    # The key signed these bytes; check they are a report or a PDF before calling them one.
     try:
         report, text = load_json(data)
     except ValueError:
         report = text = None
-    if text != data or report_problem(report):
+    if (text != data or report_problem(report)) and not is_pdf(data):
         fail(2, f"malformed report {args.report}: the signature matches, but the bytes "
-                f"are not a canonical FairProof schema {SCHEMA_VERSION} report")
+                f"are not a canonical FairProof schema {SCHEMA_VERSION} report or a PDF")
     print(f"valid, issued by key {actual}")
+
+
+def column_order(columns):
+    """Sort a group's column names in the order given to run (reports sort them)."""
+    rank = {column: i for i, column in enumerate(columns)}
+    return lambda group: sorted(group, key=lambda k: (rank.get(k, len(rank)), k))
+
+
+def describer(columns):
+    """Name groups in prose: 'source = referral, shift = night'."""
+    order = column_order(columns)
+    return lambda group: ", ".join(f"{k} = {group[k]}" for k in order(group))
+
+
+def comparison_reading(row, describe):
+    """One plain-English paragraph for one comparison row."""
+    group, ratio, p_value = describe(row["group"]), row["impact_ratio"], row["p_value"]
+    low, high = row["interval"]
+    parts = [f"{group}: {row['selected']} of {row['count']} selected ({row['rate']:.2%})."]
+    if ratio is None:
+        parts.append("No group shown in this breakdown had anyone selected, so the impact "
+                     "ratio is undefined and the four-fifths threshold does not apply.")
+    else:
+        parts.append(f"The impact ratio is {ratio:.4g}: this group's rate divided by "
+                     "the reference rate, where 1 means equal rates.")
+        if row["four_fifths_flag"]:
+            parts.append("That is below 0.8, so on this data, these tests found a gap "
+                         "of this size.")
+        else:
+            parts.append("That is at or above 0.8, so on this data, these tests did not "
+                         "find a gap of this size.")
+    parts.append(f"The 95% interval for the ratio runs from {low:.4g} to {high:.4g}.")
+    if low < 0.8 and high >= 1:
+        parts.append("That interval is wide: it holds ratios below 0.8 and also 1.0, "
+                     "so on this data the test cannot tell yet whether the true ratio "
+                     "is below 0.8 or at 1.0 (equal rates). Small groups often give this "
+                     "result; more decisions narrow the interval.")
+    elif high < 0.8:
+        parts.append("The whole interval is below 0.8.")
+    elif low >= 0.8:
+        parts.append("The whole interval is at or above 0.8.")
+    else:
+        parts.append("It holds ratios below 0.8 but stays below 1.0.")
+    parts.append(f"Fisher's exact test gives p = {p_value:.4g}: if both groups had the same "
+                 "odds of selection, a split at least this uneven would turn up with "
+                 f"probability {p_value:.4g}.")
+    if p_value < 0.05:
+        parts.append("That is below 0.05, so a split this uneven would be unusual if the "
+                     "odds were equal. It does not show what caused the gap.")
+    else:
+        parts.append("That is not below 0.05, so a split this uneven would not be unusual "
+                     "if the odds were equal. This does not show that the rates are equal.")
+    return " ".join(parts)
+
+
+def reading(report):
+    """Plain-English paragraphs for a schema 1 report, as (heading, paragraphs) pairs.
+
+    Built from the numbers alone, with fixed wording, so the same report always
+    reads the same way. Suppressed groups are named, never given numbers.
+    """
+    describe, order = describer(report["groups"]), column_order(report["groups"])
+    grouped = {}
+    for row in report["rows"]:
+        grouped.setdefault(tuple(order(row["group"])), []).append(row)
+    sections = []
+    for columns, rows in grouped.items():
+        paragraphs = []
+        references = [r for r in rows if r["status"] == "reference"]
+        comparisons = [r for r in rows if r["status"] == "comparison"]
+        hidden = [describe(r["group"]) for r in rows if r["status"] == "suppressed"]
+        for ref in references:
+            text = (f"The reference is {describe(ref['group'])}: {ref['selected']} of "
+                    f"{ref['count']} selected ({ref['rate']:.2%}), the highest rate among "
+                    "the groups shown in this breakdown.")
+            if comparisons:
+                text += " Each group below is compared with it."
+            else:
+                text += " No other group is shown, so there is nothing to compare."
+            paragraphs.append(text)
+        paragraphs.extend(comparison_reading(row, describe) for row in comparisons)
+        if hidden:
+            these = "This group is" if len(hidden) == 1 else "These groups are"
+            paragraphs.append(
+                f"Suppressed: {'; '.join(hidden)}. {these} named only. Counts and "
+                "statistics are hidden because a group, or a smaller group inside it, "
+                "falls below the minimum group size for this report.")
+        sections.append(("By " + " and ".join(columns), paragraphs))
+    return sections
+
+
+METHODS = [
+    "Selection rate: the number selected divided by the number of decisions in the "
+    "group.",
+    "Reference: in each breakdown, the shown group with the highest selection rate. "
+    "Ties go to the first group in sorted order. Groups are compared only within their "
+    "own breakdown, and each observed combination of the group columns is a breakdown "
+    "of its own.",
+    "Impact ratio and four-fifths threshold: a group's rate divided by the reference "
+    "rate. The threshold marks an unrounded ratio below 0.8, an observed rate more than "
+    "20% lower than the reference rate. It does not depend on the p-value or the "
+    "interval.",
+    "Fisher p: the two-sided Fisher exact test on the table of selected and "
+    "not-selected counts in the group and the reference. Assuming equal odds of "
+    "selection and fixed totals, it sums the probabilities of tables as likely as or "
+    "less likely than the observed one.",
+    "95% ratio interval: each rate gets a uniform Beta(1,1) prior updated with its "
+    "counts. The endpoints are the 2.5th and 97.5th percentiles of 50,000 sampled rate "
+    "ratios (NumPy seed 42 per run). \"Can't tell yet\" means the interval holds ratios "
+    "below 0.8 and also 1.0.",
+    "Small-cell suppression: a group with fewer decisions than the minimum group size "
+    "is hidden, along with every subtotal that contains it, so subtraction within this "
+    "report cannot give its counts back. Hidden groups are never a reference.",
+]
+
+LIMITS = [
+    "This report gives statistics on the buyer's data only: the decisions in the one "
+    "file it was run on.",
+    "It gives no reading of any law or regulation and does not say whether a hiring "
+    "process meets one.",
+    "It gives no verdict on the model or process behind the decisions. It cannot show "
+    "what caused a gap, and \"did not find a gap\" does not rule one out.",
+    "The tests assume each decision is independent. They do not adjust for other "
+    "factors, for choosing the reference from the same data, or for running many "
+    "comparisons.",
+    "Small-cell suppression reduces but does not remove the risk of identifying people. "
+    "Group names stay visible, and other reports or totals for the same data can reveal "
+    "hidden counts.",
+]
+
+
+def reading_text(sections):
+    lines = []
+    for heading, paragraphs in [*sections, ("Limits", LIMITS)]:
+        lines.append(heading)
+        for paragraph in paragraphs:
+            lines.extend(["", textwrap.fill(paragraph, 79)])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def report_date():
+    """Today's UTC date, or the date of SOURCE_DATE_EPOCH for repeatable output."""
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if not epoch:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        if not re.fullmatch(r"[0-9]+", epoch):
+            raise ValueError
+        return datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError, OSError):
+        fail(2, "SOURCE_DATE_EPOCH must be a whole number of seconds since 1970")
+
+
+def load_pdf():
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.platypus import (KeepTogether, Paragraph, SimpleDocTemplate,
+                                        Table, TableStyle)
+        from reportlab.platypus.doctemplate import LayoutError
+    except ImportError:
+        fail(2, INSTALL_PDF)
+    return {"colors": colors, "letter": letter, "ParagraphStyle": ParagraphStyle,
+            "styles": getSampleStyleSheet(), "KeepTogether": KeepTogether,
+            "Paragraph": Paragraph, "SimpleDocTemplate": SimpleDocTemplate,
+            "Table": Table, "TableStyle": TableStyle, "LayoutError": LayoutError}
+
+
+def signature_text(signed):
+    """The signature block: a list of paragraphs, each a list of (text, is_code) runs."""
+    if signed is None:
+        return [[("Unsigned. This PDF carries no signature, and it shows no signature "
+                  "for the JSON report, so nothing here shows who issued the results or "
+                  "that they are unchanged. The SHA-256 above only lets you compare the "
+                  "report file against a checksum you got some other way.", False)]]
+    key, report_name, report_sig, pdf_name, pdf_sig = signed
+    return [
+        [("The JSON report and this PDF are each signed with Ed25519 by key ", False),
+         (key, True), (".", False)],
+        [("To check the JSON report, install FairProof with its sign extra and run ",
+          False), (f"fairproof verify {report_name} --sig {report_sig} --pubkey "
+                   "public.pem", True), (".", False)],
+        [("To check this PDF, run ", False),
+         (f"fairproof verify {pdf_name} --sig {pdf_sig} --pubkey public.pem", True),
+         (". Each prints \"valid, issued by key\" and the fingerprint above when the "
+          "file is unchanged.", False)],
+        [("A signature shows which key signed and that the file has not changed since. "
+          "Check the fingerprint against one you got from the issuer some other way. It "
+          "says nothing about the decisions behind the data.", False)],
+    ]
+
+
+def pdf_sections(report, report_name, digest, date, signed):
+    """Everything the PDF says, in order, as (heading, paragraphs) pairs.
+
+    The results table is rendered between the details and the reading.
+    """
+    details = [
+        f"Report file: {report_name}",
+        f"SHA-256 of the report file: {digest}",
+        f"Date: {date} (UTC)",
+        f"Tool version: fairproof {report['tool_version']} computed the results; "
+        f"fairproof {__version__} made this PDF.",
+        f"Outcome column: {report['outcome']}. Group columns: "
+        f"{', '.join(report['groups'])}. Minimum group size: {report['min_cell']}.",
+    ]
+    return [("Details", details), *reading(report), ("Methods", METHODS),
+            ("Limits", LIMITS)], signature_text(signed)
+
+
+def render_pdf(report, report_name, digest, date, signed, lib):
+    from xml.sax.saxutils import escape
+
+    styles = lib["styles"]
+    ParagraphStyle, Paragraph = lib["ParagraphStyle"], lib["Paragraph"]
+    body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9.5, leading=12.5)
+    cell = ParagraphStyle("cell", parent=body, fontSize=7, leading=8.5)
+    heading = ParagraphStyle("heading", parent=styles["Heading2"], fontSize=12,
+                             spaceBefore=10, spaceAfter=4)
+    subheading = ParagraphStyle("subheading", parent=styles["Heading3"], fontSize=10,
+                                spaceBefore=6, spaceAfter=2)
+    sections, signature = pdf_sections(report, report_name, digest, date, signed)
+    details, *readings, methods, limits = sections
+
+    story = [Paragraph("Statistical disparity report", styles["Title"])]
+
+    def add(title, paragraphs, style=heading):
+        story.append(Paragraph(escape(title), style))
+        story.extend(Paragraph(escape(text), body) for text in paragraphs)
+
+    add(*details)
+    story.append(Paragraph("Results", heading))
+    header = [Paragraph(escape(h), cell) for h in TABLE_HEADER]
+    cells = [[Paragraph(escape(v), cell) for v in line]
+             for line in table_rows(report["rows"], describer(report["groups"]))]
+    # splitInRow lets a row taller than a page (a very long group name) break
+    # across pages instead of failing the layout.
+    table = lib["Table"]([header, *cells], repeatRows=1, splitInRow=1,
+                         colWidths=[100, 24, 34, 38, 100, 32, 24, 36, 64, 52])
+    colors = lib["colors"]
+    table.setStyle(lib["TableStyle"]([
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8e8e8")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+    ]))
+    story.append(table)
+    story.append(Paragraph("Plain-language reading", heading))
+    for title, paragraphs in readings:
+        add(title, paragraphs, subheading)
+    add(*methods)
+    add(*limits)
+    code = "<font face='Courier'>{}</font>"
+    story.append(lib["KeepTogether"]([Paragraph("Signature", heading), *(
+        Paragraph("".join(code.format(escape(t)) if is_code else escape(t)
+                          for t, is_code in runs), body)
+        for runs in signature)]))
+
+    buffer = BytesIO()
+    # With SOURCE_DATE_EPOCH set, ReportLab stamps that time and a repeatable ID.
+    repeatable = bool(os.environ.get("SOURCE_DATE_EPOCH", "").strip())
+    try:
+        lib["SimpleDocTemplate"](
+            buffer, pagesize=lib["letter"], leftMargin=54, rightMargin=54, topMargin=54,
+            bottomMargin=54, title="Statistical disparity report",
+            creator=f"fairproof {__version__}", invariant=int(repeatable),
+        ).build(story)
+    except lib["LayoutError"]:
+        fail(2, f"cannot lay out a PDF of {report_name}: some text is too large "
+                "to fit on a page")
+    return buffer.getvalue()
+
+
+def report_command(args, parser):
+    if args.key and not args.pdf:
+        parser.error("--key signs the PDF, so it needs --pdf")
+    if args.sig and not args.key:
+        parser.error("--sig needs --key")
+    if args.pdf is not None and not args.pdf.name:
+        parser.error("--pdf needs a file name")
+    data = read_bytes(args.report, "report")
+    try:
+        report, text = load_json(data)
+    except ValueError as exc:
+        fail(2, f"malformed report {args.report}: not strict UTF-8 JSON ({exc})")
+    problem = report_problem(report)
+    if problem:
+        fail(2, f"malformed report {args.report}: not a FairProof schema "
+                f"{SCHEMA_VERSION} report ({problem})")
+    # A signed PDF tells the reader to verify the JSON, and verify only accepts
+    # the canonical bytes, so never sign a PDF of any other form.
+    if args.key and text != data:
+        fail(2, f"report {args.report} is not in canonical form, so fairproof verify "
+                "would reject it; write it with fairproof run ... --out <file>")
+    try:
+        sections = reading(report)
+        table_rows(report["rows"], describer(report["groups"]))
+    except (LookupError, TypeError, ValueError, AttributeError):
+        fail(2, f"malformed report {args.report}: a row is missing a field "
+                "or has one of the wrong type")
+    if not args.pdf:
+        sys.stdout.write(reading_text(sections))
+        return
+    lib = load_pdf()
+    date = report_date()
+    signed = key = None
+    pdf_sig = args.pdf.with_name(args.pdf.name + ".sig")
+    if args.key:
+        invalid_signature, unsupported, serialization, ed25519 = load_crypto()
+        key = load_private_key(args.key, unsupported, serialization, ed25519)
+        report_sig = args.sig or args.report.with_name(args.report.name + ".sig")
+        claimed, signature = read_signature(report_sig)
+        actual = fingerprint(key.public_key(), serialization)
+        if claimed != actual:
+            fail(1, f"invalid: {report_sig} names key {claimed}, "
+                    f"but {args.key} is key {actual}")
+        try:
+            key.public_key().verify(signature, data)
+        except invalid_signature:
+            fail(1, f"invalid: {report_sig} does not match {args.report}; "
+                    "sign the report again with fairproof sign")
+        signed = (actual, args.report.name, report_sig.name, args.pdf.name, pdf_sig.name)
+    pdf = render_pdf(report, args.report.name, hashlib.sha256(data).hexdigest(), date,
+                     signed, lib)
+    write_new(args.pdf, pdf)
+    if key is None:
+        print(f"wrote {args.pdf} (unsigned)")
+        return
+    # A signed PDF is written with its signature or not at all.
+    write_new(pdf_sig, canonical(signature_record(key, pdf, serialization)),
+              undo=args.pdf)
+    print(f"wrote {args.pdf} and {pdf_sig}, signed by key {signed[0]}")
 
 
 def run(args, parser):
@@ -447,9 +875,21 @@ def main(argv=None):
     verify_parser.add_argument("--sig", type=Path, required=True, help="signature file")
     verify_parser.add_argument("--pubkey", type=Path, required=True, help="public key PEM")
 
+    report_parser = commands.add_parser(
+        "report", help="read a JSON report in plain English, or make a PDF of it")
+    report_parser.add_argument("report", type=Path, help="JSON report from run --out")
+    report_parser.add_argument("--pdf", type=Path, help="write a PDF report to this file")
+    report_parser.add_argument("--key", type=Path,
+                               help="private key PEM: check the report's signature "
+                                    "and sign the PDF (writes <pdf>.sig)")
+    report_parser.add_argument("--sig", type=Path,
+                               help="the report's signature file (default <report>.sig)")
+
     args = parser.parse_args(argv)
     if args.command == "run":
         run(args, run_parser)
+    elif args.command == "report":
+        report_command(args, report_parser)
     elif args.command == "keygen":
         keygen(args)
     elif args.command == "sign":

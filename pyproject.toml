@@ -11,6 +11,7 @@ dependencies = ["numpy>=1.23", "scipy>=1.10"]
 
 [project.optional-dependencies]
 sign = ["cryptography>=42"]
+pdf = ["reportlab>=4"]
 
 [project.scripts]
 fairproof = "fairproof:main"
