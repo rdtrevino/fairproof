@@ -20,6 +20,24 @@ def sample(name, selected, count):
     return f"{name},1\n" * selected + f"{name},0\n" * (count - selected)
 
 
+def minimal_pdf():
+    """A small, well-formed one-page PDF built by hand, with a correct xref table."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1, xref)
+    return bytes(out)
+
+
 class CliTests(unittest.TestCase):
     def invoke(self, csv, *extra):
         from fairproof import main
@@ -453,6 +471,7 @@ class SigningTests(unittest.TestCase):
 
         report = json.loads(self.report.read_bytes())
         good = self.report.read_bytes()
+        pdf = minimal_pdf()
         for data in [
             b"not json at all",
             json.dumps(report, indent=2).encode("utf-8"),
@@ -461,17 +480,32 @@ class SigningTests(unittest.TestCase):
             good.replace(b'"schema_version":1', b'"schema_version":1.0'),
             good.replace(b'"tool":"fairproof"', b'"tool":"fairproof","x":NaN'),
             canonical([report]),
+            # Bytes that only look like a PDF.
+            b"%PDF-%%EOF",
+            b"%PDF-1.4\nWe certify compliance.\n%%EOF",
+            b"%PDF-1.4\nWe certify compliance.\nstartxref\n0\n%%EOF\n",
+            b"%PDF-1.4\nxref\ntrailer\nstartxref\n9\n%%EOF\n",
+            pdf.replace(b"%PDF-1.4", b"%PDF-9.9", 1),
+            pdf.replace(b"%PDF-1.4", b"%PDF-", 1),
+            pdf.replace(b"startxref\n", b"startxref\n1", 1),
+            pdf.replace(b"trailer", b"tr", 1),
+            pdf + b"We certify compliance.\n",
+            pdf + b"%%EOF",
+            pdf.replace(b"%%EOF", b"%%EOR"),
         ]:
-            with self.subTest(data=data[:40]):
+            with self.subTest(data=data[:24] + b"..." + data[-24:]):
                 self.sign_bytes(data)
                 code, out, err = self.verify()
                 self.assertEqual(code, 2)
                 self.assertIn("the signature matches", err)
                 self.assertIn("not a canonical FairProof schema 1 report", err)
                 self.assertEqual(out, "")
-        # The same check passes for a real report signed the same way.
-        self.sign_bytes(good)
-        self.assertEqual(self.verify()[0], 0)
+        # The same check passes for a real report, and a whole PDF with only
+        # whitespace after %%EOF, signed the same way.
+        for data in [good, pdf, pdf + b" \r\n\x00"]:
+            with self.subTest(data=data[:24] + b"..." + data[-24:]):
+                self.sign_bytes(data)
+                self.assertEqual(self.verify()[0], 0)
 
     def test_keygen_refuses_a_dangling_symlink(self):
         folder = self.dir / "linked"
@@ -701,9 +735,11 @@ class ReadingTests(unittest.TestCase):
 class WordingGuardTests(unittest.TestCase):
     def test_guard_matches_banned_words_and_allows_the_product_name(self):
         for word in ["Fair", "fairness", "AUDIT", "audited", "Compliance", "ADMT-ready",
-                     "anonymised", "de-identified", "privacy protection", "legally"]:
+                     "anonymised", "de-identified", "privacy protection", "legally",
+                     "lending", "loan", "certified", "certification", "compliant",
+                     "unbiased"]:
             self.assertRegex(word, BANNED)
-        self.assertIsNone(BANNED.search("FairProof fairproof unfair-ish"[:18]))
+        self.assertIsNone(BANNED.search("FairProof fairproof unfair-ish"))
 
     def test_reading_and_pdf_text_use_no_banned_words(self):
         from fairproof import LIMITS, pdf_sections, reading_text
@@ -797,6 +833,28 @@ class PdfTests(unittest.TestCase):
         self.assertIn("g=<b>A&B</b>:1of6selected",
                       pdf_text(self.pdf.read_bytes()).replace(" ", ""))
 
+    def test_very_long_group_name_splits_across_pages(self):
+        # One group name, from the buyer's CSV, longer than a page holds in its cell.
+        csv = "g,y\n" + sample("A" * 1600, 3, 6) + sample("B", 5, 6)
+        self.report = make_report(self.dir, csv, "g", name="long.json")
+        code, out, err = self.render()
+        self.assertEqual(code, 0, err)
+        self.assertIn("(unsigned)", out)
+        self.assertTrue(self.pdf.read_bytes().rstrip().endswith(b"%%EOF"))
+
+    def test_layout_error_exits_2_and_writes_nothing(self):
+        from reportlab.platypus import SimpleDocTemplate
+        from reportlab.platypus.doctemplate import LayoutError
+
+        with mock.patch.object(SimpleDocTemplate, "build",
+                               side_effect=LayoutError("Flowable too large")):
+            code, out, err = self.render()
+        self.assertEqual(code, 2)
+        self.assertIn("cannot lay out a PDF of report.json", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+        self.assertFalse(self.pdf.exists())
+
     def test_refuses_to_overwrite_and_rejects_bad_epoch(self):
         self.pdf.write_bytes(b"keep")
         code, _, err = self.render()
@@ -883,6 +941,43 @@ class PdfSigningTests(unittest.TestCase):
         code, _, err = self.render()
         self.assertEqual(code, 2)
         self.assertIn("cannot read signature file", err)
+        self.assertFalse(self.pdf.exists())
+        self.assertFalse(self.pdf_sig.exists())
+
+    def test_bytes_after_eof_are_not_a_pdf(self):
+        from cryptography.hazmat.primitives import serialization
+
+        from fairproof import canonical, signature_record
+
+        self.assertEqual(self.render()[0], 0)
+        key = serialization.load_pem_private_key(self.key.read_bytes(), password=None)
+        data = self.pdf.read_bytes() + b"We certify compliance.\n"
+        self.pdf.write_bytes(data)
+        self.pdf_sig.write_bytes(canonical(signature_record(key, data, serialization)))
+        code, out, err = self.verify_pdf()
+        self.assertEqual(code, 2)
+        self.assertIn("not a canonical FairProof schema 1 report or a PDF", err)
+        self.assertEqual(out, "")
+
+    def test_non_canonical_report_is_not_signed(self):
+        from cryptography.hazmat.primitives import serialization
+
+        from fairproof import canonical, signature_record
+
+        # A pretty-printed copy of the report, signed by the same key outside fairproof.
+        pretty = json.dumps(json.loads(self.report.read_bytes()), indent=2).encode("utf-8")
+        self.report.write_bytes(pretty)
+        key = serialization.load_pem_private_key(self.key.read_bytes(), password=None)
+        report_sig = Path(str(self.report) + ".sig")
+        report_sig.write_bytes(canonical(signature_record(key, pretty, serialization)))
+        # fairproof verify rejects those bytes, so a PDF must not point readers at them.
+        code, _, err = call("verify", str(self.report), "--sig", str(report_sig),
+                            "--pubkey", str(self.public))
+        self.assertEqual(code, 2, err)
+        code, out, err = self.render()
+        self.assertEqual(code, 2)
+        self.assertIn("not in canonical form", err)
+        self.assertEqual(out, "")
         self.assertFalse(self.pdf.exists())
         self.assertFalse(self.pdf_sig.exists())
 

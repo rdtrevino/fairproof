@@ -382,8 +382,31 @@ def read_signature(path):
     return claimed, signature
 
 
+PDF_SPACE = rb"[\x00\t\n\f\r ]"
+PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-7]|2\.0)[\r\n]")
+PDF_TAIL = re.compile(rb"[\r\n]startxref" + PDF_SPACE + rb"+(\d{1,10})" + PDF_SPACE
+                      + rb"+%%EOF" + PDF_SPACE + rb"*\Z")
+PDF_XREF_STREAM = re.compile(rb"\d+" + PDF_SPACE + rb"+\d+" + PDF_SPACE + rb"+obj\b")
+
+
 def is_pdf(data):
-    return data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:]
+    """True only for bytes laid out as a whole PDF file.
+
+    That is a versioned header, at least one object, and a final startxref that
+    points at a cross-reference table (with its trailer) or stream, followed by
+    %%EOF with nothing but whitespace after it.
+    """
+    if not PDF_HEADER.match(data) or b"endobj" not in data:
+        return False
+    tail = PDF_TAIL.search(data, max(0, len(data) - 1024))
+    if tail is None:
+        return False
+    offset = int(tail.group(1))
+    if not 0 < offset < tail.start():
+        return False
+    if data.startswith(b"xref", offset):
+        return b"trailer" in data[offset:tail.start()]
+    return PDF_XREF_STREAM.match(data, offset) is not None
 
 
 def verify(args):
@@ -575,12 +598,13 @@ def load_pdf():
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
         from reportlab.platypus import (KeepTogether, Paragraph, SimpleDocTemplate,
                                         Table, TableStyle)
+        from reportlab.platypus.doctemplate import LayoutError
     except ImportError:
         fail(2, INSTALL_PDF)
     return {"colors": colors, "letter": letter, "ParagraphStyle": ParagraphStyle,
             "styles": getSampleStyleSheet(), "KeepTogether": KeepTogether,
             "Paragraph": Paragraph, "SimpleDocTemplate": SimpleDocTemplate,
-            "Table": Table, "TableStyle": TableStyle}
+            "Table": Table, "TableStyle": TableStyle, "LayoutError": LayoutError}
 
 
 def signature_text(signed):
@@ -650,7 +674,9 @@ def render_pdf(report, report_name, digest, date, signed, lib):
     header = [Paragraph(escape(h), cell) for h in TABLE_HEADER]
     cells = [[Paragraph(escape(v), cell) for v in line]
              for line in table_rows(report["rows"], describer(report["groups"]))]
-    table = lib["Table"]([header, *cells], repeatRows=1,
+    # splitInRow lets a row taller than a page (a very long group name) break
+    # across pages instead of failing the layout.
+    table = lib["Table"]([header, *cells], repeatRows=1, splitInRow=1,
                          colWidths=[100, 24, 34, 38, 100, 32, 24, 36, 64, 52])
     colors = lib["colors"]
     table.setStyle(lib["TableStyle"]([
@@ -674,11 +700,15 @@ def render_pdf(report, report_name, digest, date, signed, lib):
     buffer = BytesIO()
     # With SOURCE_DATE_EPOCH set, ReportLab stamps that time and a repeatable ID.
     repeatable = bool(os.environ.get("SOURCE_DATE_EPOCH", "").strip())
-    lib["SimpleDocTemplate"](
-        buffer, pagesize=lib["letter"], leftMargin=54, rightMargin=54, topMargin=54,
-        bottomMargin=54, title="Statistical disparity report",
-        creator=f"fairproof {__version__}", invariant=int(repeatable),
-    ).build(story)
+    try:
+        lib["SimpleDocTemplate"](
+            buffer, pagesize=lib["letter"], leftMargin=54, rightMargin=54, topMargin=54,
+            bottomMargin=54, title="Statistical disparity report",
+            creator=f"fairproof {__version__}", invariant=int(repeatable),
+        ).build(story)
+    except lib["LayoutError"]:
+        fail(2, f"cannot lay out a PDF of {report_name}: some text is too large "
+                "to fit on a page")
     return buffer.getvalue()
 
 
@@ -689,13 +719,18 @@ def report_command(args, parser):
         parser.error("--sig needs --key")
     data = read_bytes(args.report, "report")
     try:
-        report, _ = load_json(data)
+        report, text = load_json(data)
     except ValueError as exc:
         fail(2, f"malformed report {args.report}: not strict UTF-8 JSON ({exc})")
     problem = report_problem(report)
     if problem:
         fail(2, f"malformed report {args.report}: not a FairProof schema "
                 f"{SCHEMA_VERSION} report ({problem})")
+    # A signed PDF tells the reader to verify the JSON, and verify only accepts
+    # the canonical bytes, so never sign a PDF of any other form.
+    if args.key and text != data:
+        fail(2, f"report {args.report} is not in canonical form, so fairproof verify "
+                "would reject it; write it with fairproof run ... --out <file>")
     try:
         sections = reading(report)
         table_rows(report["rows"], describer(report["groups"]))
