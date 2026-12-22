@@ -115,16 +115,69 @@ fairproof verify report.json --sig report.json.sig --pubkey keys/public.pem
 - `verify` exits 0 and prints `valid, issued by key <fingerprint>` when the
   signature matches. It exits 1 if the report was edited or the public key is
   not the one that signed it, and 2 if a file is missing or malformed, including
-  when the signature matches bytes that are not a canonical schema 1 report.
+  when the signature matches bytes that are neither a canonical schema 1 report
+  nor a PDF.
 
 Check the fingerprint against one you got from the issuer some other way: a
 signature only shows which key signed, not who holds that key. FairProof has
 not yet published an issuing key, so no report is signed by FairProof yet.
 
+## Plain-language reading and PDF report
+
+`fairproof report` reads a JSON report written by `run --out` and explains
+each comparison in short, fixed sentences built from its numbers alone: the
+selection rates and impact ratio, whether the 95% interval is too wide to tell,
+and what the Fisher p-value means. Suppressed groups are named, with no numbers.
+
+```sh
+fairproof report report.json                  # print the reading
+fairproof report report.json --pdf report.pdf # write a PDF
+```
+
+On the synthetic [`examples/screening.csv`](examples/screening.csv)
+(`--group age_band --group source`), one paragraph reads:
+
+```text
+age_band = 40_plus, source = job_board: 3 of 9 selected (33.33%). The impact
+ratio is 0.4667: this group's rate divided by the reference rate, where 1 means
+equal rates. That is below 0.8, so on this data, these tests found a gap of
+this size. The 95% interval for the ratio runs from 0.1719 to 1.284. That
+interval is wide: it holds ratios below 0.8 and also 1.0, so on this data the
+test cannot tell yet whether the true ratio is below 0.8 or at 1.0 (equal
+rates). [...]
+```
+
+The PDF needs another optional extra, `pip install -e ".[pdf]"`, which installs
+ReportLab (BSD licence). Without it, `--pdf` stops with a message naming the
+extra; the printed reading still works. The PDF holds the title "Statistical
+disparity report", the report file's name and SHA-256, the date (UTC), the tool
+versions, the results table, the reading, the methods, the limits and a
+signature block. It uses the standard Helvetica font, so characters outside
+Western European alphabets in group names show as boxes; the JSON keeps them.
+Set `SOURCE_DATE_EPOCH` (seconds since 1970) to fix the date, and the same
+report then gives the same PDF bytes.
+
+To sign the PDF, sign the JSON report first, then pass the same private key
+(the `sign` extra is needed too):
+
+```sh
+fairproof sign report.json --key keys/private.pem
+fairproof report report.json --pdf report.pdf --key keys/private.pem
+fairproof verify report.pdf --sig report.pdf.sig --pubkey keys/public.pem
+```
+
+With `--key`, `report` first checks that `report.json.sig` (or `--sig`) was made
+by that key for these exact bytes, and exits 1 if not. It then writes the PDF,
+whose signature block names the key fingerprint and the two `fairproof verify`
+commands, and signs the PDF's exact bytes into `report.pdf.sig`, in the same
+format as a report signature. It never replaces an existing file. `verify`
+accepts a signed canonical report or a signed PDF. Without `--key` the PDF says
+plainly that it is unsigned.
+
 ## Tests
 
 Run `python -m unittest -v` to execute the tests. Signing tests are skipped
-unless the `sign` extra is installed.
+unless the `sign` extra is installed, and PDF tests unless the `pdf` extra is.
 
 ## Licence
 

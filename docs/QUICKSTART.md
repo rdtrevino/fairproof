@@ -20,7 +20,7 @@ fairproof --help
 
 `pip install -e .` installs the `fairproof` command and its two dependencies,
 NumPy and SciPy (`pyproject.toml`). `fairproof --help` should print
-`usage: fairproof [-h] [--version] {run,keygen,sign,verify} ...`. To run the
+`usage: fairproof [-h] [--version] {run,keygen,sign,verify,report} ...`. To run the
 test suite, use `python -m unittest -v`.
 
 ## 2. Shape your CSV
@@ -73,6 +73,9 @@ observed age band by source pair. Each breakdown is compared within itself.
 Add `--json` for the same rows in a JSON report, with `null` where a value is
 unavailable, or `--out report.json` to write that report to a file. To sign a
 report, see "Signed reports" in the [README](../README.md#signed-reports).
+`fairproof report report.json` prints a plain-language reading of that report,
+and `--pdf` writes it as a PDF; see the
+[README](../README.md#plain-language-reading-and-pdf-report).
 
 ## 4. Read each column
 

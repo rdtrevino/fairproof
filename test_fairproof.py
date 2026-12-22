@@ -4,9 +4,11 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -549,3 +551,362 @@ class MissingExtraTests(unittest.TestCase):
             csv = Path(folder) / "d.csv"
             csv.write_text(DATA, encoding="utf-8")
             self.assertEqual(call("run", str(csv), "--outcome", "y", "--group", "g")[0], 0)
+
+
+HAS_PDF = importlib.util.find_spec("reportlab") is not None
+EXAMPLE = Path(__file__).with_name("examples") / "screening.csv"
+EPOCH = {"SOURCE_DATE_EPOCH": "1766361600"}  # 2025-12-22 UTC
+# Words the reading and the PDF must never use (offer.md launch stop conditions).
+# FairProof, the product name, is allowed; "fair" and "fairness" are not.
+BANNED = re.compile(r"audit|certified|certification|compliant|compliance|admt-ready"
+                    r"|unbiased|anonymi|de-identif|privacy protection|legal|lending|loan"
+                    r"|\bfair\b|\bfairness\b", re.IGNORECASE)
+
+
+def make_report(folder, csv_text, *groups, outcome="y", name="report.json"):
+    """Write csv_text to a file, run fairproof on it and return the report path."""
+    csv = Path(folder) / (name + ".csv")
+    csv.write_text(csv_text, encoding="utf-8")
+    out = Path(folder) / name
+    args = [arg for group in groups for arg in ("--group", group)]
+    code, _, err = call("run", str(csv), "--outcome", outcome, *args, "--out", str(out))
+    assert code == 0, err
+    return out
+
+
+# Synthetic hiring screens: no real people.
+SYNTHETIC = {
+    "screening example": (EXAMPLE.read_text(encoding="utf-8"), "age_band", "source"),
+    "clear gap": ("source,advanced\n" + sample("referral", 60, 100)
+                  + sample("job_board", 10, 100), "source"),
+    "close rates": ("source,advanced\n" + sample("referral", 52, 100)
+                    + sample("job_board", 50, 100), "source"),
+    "nobody advanced": ("source,advanced\n" + sample("referral", 0, 6)
+                        + sample("job_board", 0, 7), "source"),
+    "small groups": ("source,shift,advanced\n" + sample("referral,day", 4, 6)
+                     + sample("referral,night", 1, 2) + sample("job_board,day", 2, 6)
+                     + sample("job_board,night", 3, 7), "source", "shift"),
+}
+
+
+def pdf_text(data):
+    """The text a PDF shows: every string drawn with Tj, in order, decoded."""
+    def unescape(match):
+        code = match.group(1)
+        if code[:1].isdigit():
+            return bytes([int(code, 8)])
+        return {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}.get(code, code)
+
+    strings = []
+    for header, raw in re.findall(rb"<<(.*?)>>\s*stream\r?\n(.*?)endstream", data, re.S):
+        if b"ASCII85Decode" in header:
+            raw = base64.a85decode(raw.strip(), adobe=True)
+        if b"FlateDecode" in header:
+            raw = zlib.decompress(raw)
+        for text in re.findall(rb"\(((?:\\.|[^\\)])*)\)\s*Tj", raw, re.S):
+            text = re.sub(rb"\\([0-7]{1,3}|.)", unescape, text, flags=re.S)
+            strings.append(text.decode("cp1252"))
+    return re.sub(r"\s+", " ", " ".join(strings))
+
+
+class ReadingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def read(self, name):
+        report = make_report(self.dir, *SYNTHETIC[name], outcome="advanced",
+                             name=name.replace(" ", "_") + ".json")
+        code, out, err = call("report", str(report))
+        self.assertEqual(code, 0, err)
+        return " ".join(out.split())
+
+    def test_screening_example_reads_from_its_numbers(self):
+        text = self.read("screening example")
+        self.assertIn("age_band = 40_plus, source = job_board: 3 of 9 selected (33.33%). "
+                      "The impact ratio is 0.4667", text)
+        self.assertIn("That is below 0.8, so on this data, these tests found a gap of "
+                      "this size.", text)
+        self.assertIn("The 95% interval for the ratio runs from 0.1719 to 1.284. That "
+                      "interval is wide", text)
+        self.assertIn("on this data the test cannot tell yet", text)
+        self.assertIn("Fisher's exact test gives p = 0.3147", text)
+        self.assertIn("That is not below 0.05", text)
+        self.assertIn("age_band = under_40, source = job_board: 7 of 10 selected (70.00%). "
+                      "The impact ratio is 0.98: this group's rate divided by the reference "
+                      "rate, where 1 means equal rates. That is at or above 0.8, so on this "
+                      "data, these tests did not find a gap of this size.", text)
+        self.assertIn("The reference is age_band = under_40, source = referral: 5 of 7 "
+                      "selected (71.43%)", text)
+        # One paragraph per comparison, and the reading is the same every time.
+        self.assertEqual(text.count("The impact ratio is"), 2)
+        self.assertEqual(text, self.read("screening example"))
+
+    def test_clear_gap_and_close_rates(self):
+        text = self.read("clear gap")
+        self.assertIn("source = job_board: 10 of 100 selected (10.00%). The impact ratio "
+                      "is 0.1667", text)
+        self.assertIn("these tests found a gap of this size", text)
+        self.assertIn("The whole interval is below 0.8.", text)
+        self.assertIn("That is below 0.05, so a split this uneven would be unusual", text)
+        self.assertNotIn("cannot tell yet", text)
+        text = self.read("close rates")
+        self.assertIn("these tests did not find a gap of this size", text)
+        self.assertIn("This does not show that the rates are equal.", text)
+
+    def test_undefined_ratio_is_explained(self):
+        text = self.read("nobody advanced")
+        self.assertIn("the impact ratio is undefined and the four-fifths threshold does "
+                      "not apply", text)
+        self.assertNotIn("found a gap", text)
+
+    def test_suppressed_groups_are_named_without_numbers(self):
+        rows = json.loads(make_report(self.dir, *SYNTHETIC["small groups"],
+                                      outcome="advanced").read_bytes())["rows"]
+        hidden = [r["group"] for r in rows if r["status"] == "suppressed"]
+        self.assertIn({"source": "referral", "shift": "night"}, hidden)
+        text = self.read("small groups")
+        suppressed = re.findall(r"Suppressed: [^.]*\.[^.]*\.[^.]*\.", text)
+        self.assertEqual(len(suppressed), 3, text)
+        for sentence in suppressed:
+            self.assertNotRegex(sentence, r"[0-9]")
+        self.assertIn("Suppressed: source = referral, shift = night. This group is named "
+                      "only.", text)
+
+    def test_report_rejects_malformed_input(self):
+        good = make_report(self.dir, DATA, "g")
+        report = json.loads(good.read_bytes())
+        cases = {
+            "not json": b"{",
+            "not a report": b'{"rows":[]}',
+            "row missing a field": json.dumps(
+                {**report, "rows": [{"group": {"g": "A"}, "status": "comparison"}]}).encode(),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                path = self.dir / "bad.json"
+                path.write_bytes(data)
+                code, out, err = call("report", str(path))
+                self.assertEqual(code, 2)
+                self.assertIn("malformed report", err)
+                self.assertEqual(out, "")
+        code, _, err = call("report", str(good), "--key", "k.pem")
+        self.assertEqual(code, 2)
+        self.assertIn("needs --pdf", err)
+
+
+class WordingGuardTests(unittest.TestCase):
+    def test_guard_matches_banned_words_and_allows_the_product_name(self):
+        for word in ["Fair", "fairness", "AUDIT", "audited", "Compliance", "ADMT-ready",
+                     "anonymised", "de-identified", "privacy protection", "legally"]:
+            self.assertRegex(word, BANNED)
+        self.assertIsNone(BANNED.search("FairProof fairproof unfair-ish"[:18]))
+
+    def test_reading_and_pdf_text_use_no_banned_words(self):
+        from fairproof import LIMITS, pdf_sections, reading_text
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name, (csv_text, *groups) in SYNTHETIC.items():
+                report = json.loads(make_report(folder, csv_text, *groups,
+                                                outcome="advanced").read_bytes())
+                for signed in (None, ("ab" * 32, "report.json", "report.json.sig",
+                                      "report.pdf", "report.pdf.sig")):
+                    sections, signature = pdf_sections(report, "report.json", "0" * 64,
+                                                       "2026-12-22", signed)
+                    texts = [reading_text(sections)]
+                    texts += [text for _, paragraphs in sections for text in paragraphs]
+                    texts += ["".join(t for t, _ in runs) for runs in signature]
+                    for text in texts:
+                        with self.subTest(report=name, signed=bool(signed)):
+                            self.assertIsNone(BANNED.search(text), text)
+                (Path(folder) / "report.json").unlink()
+        limits = " ".join(LIMITS)
+        self.assertIn("statistics on the buyer's data only", limits)
+        self.assertIn("gives no reading of any law", limits)
+        self.assertIn("no verdict on the model", limits)
+        self.assertIn("reduces but does not remove the risk of identifying people", limits)
+
+    @unittest.skipUnless(HAS_PDF, "needs the pdf extra: pip install fairproof[pdf]")
+    def test_rendered_pdf_text_uses_no_banned_words(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, EPOCH):
+            for name, (csv_text, *groups) in SYNTHETIC.items():
+                report = make_report(folder, csv_text, *groups, outcome="advanced",
+                                     name=name.replace(" ", "_") + ".json")
+                pdf = Path(folder) / (report.stem + ".pdf")
+                self.assertEqual(call("report", str(report), "--pdf", str(pdf))[0], 0)
+                text = pdf_text(pdf.read_bytes())
+                with self.subTest(report=name):
+                    self.assertIn("Limits", text)
+                    self.assertIsNone(BANNED.search(text), BANNED.search(text))
+
+
+@unittest.skipUnless(HAS_PDF, "needs the pdf extra: pip install fairproof[pdf]")
+class PdfTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.report = make_report(self.dir, *SYNTHETIC["screening example"],
+                                  outcome="advanced")
+        self.pdf = self.dir / "report.pdf"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def render(self, out=None):
+        with mock.patch.dict(os.environ, EPOCH):
+            return call("report", str(self.report), "--pdf", str(out or self.pdf))
+
+    def test_pdf_holds_every_section(self):
+        import hashlib
+
+        from fairproof import __version__
+
+        code, out, err = self.render()
+        self.assertEqual(code, 0, err)
+        self.assertIn("(unsigned)", out)
+        data = self.pdf.read_bytes()
+        self.assertTrue(data.startswith(b"%PDF-"))
+        text = pdf_text(data)
+        digest = hashlib.sha256(self.report.read_bytes()).hexdigest()
+        for expected in [
+            "Statistical disparity report",
+            "Report file: report.json", f"SHA-256 of the report file: {digest}",
+            "Date: 2025-12-22 (UTC)", f"fairproof {__version__} made this PDF",
+            "Results", "95% ratio interval", "0.4667", "[0.1719, 1.284]", "suppressed",
+            "Plain-language reading", "these tests found a gap of this size",
+            "Methods", "Beta(1,1)", "Limits", "statistics on the buyer's data only",
+            "Signature", "Unsigned. This PDF carries no signature",
+        ]:
+            self.assertIn(expected, text)
+        self.assertNotIn(b"/CreationDate (D:2000", data)
+        self.assertIn(b"/CreationDate (D:20251222", data)
+
+    def test_pdf_is_repeatable_with_source_date_epoch(self):
+        self.assertEqual(self.render()[0], 0)
+        self.assertEqual(self.render(self.dir / "again.pdf")[0], 0)
+        self.assertEqual(self.pdf.read_bytes(), (self.dir / "again.pdf").read_bytes())
+
+    def test_markup_in_group_names_is_text(self):
+        csv = "g,y\n" + sample("<b>A&B</b>", 1, 6) + sample("C", 5, 6)
+        self.report = make_report(self.dir, csv, "g", name="markup.json")
+        self.assertEqual(self.render()[0], 0)
+        # Escaped markup is drawn in pieces, so compare without spaces.
+        self.assertIn("g=<b>A&B</b>:1of6selected",
+                      pdf_text(self.pdf.read_bytes()).replace(" ", ""))
+
+    def test_refuses_to_overwrite_and_rejects_bad_epoch(self):
+        self.pdf.write_bytes(b"keep")
+        code, _, err = self.render()
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite", err)
+        self.assertEqual(self.pdf.read_bytes(), b"keep")
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "yesterday"}):
+            code, _, err = call("report", str(self.report), "--pdf", str(self.dir / "x.pdf"))
+        self.assertEqual(code, 2)
+        self.assertIn("SOURCE_DATE_EPOCH", err)
+        self.assertFalse((self.dir / "x.pdf").exists())
+
+
+@unittest.skipUnless(HAS_PDF and HAS_CRYPTO,
+                     "needs the pdf and sign extras: pip install fairproof[pdf,sign]")
+class PdfSigningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.report = make_report(self.dir, *SYNTHETIC["screening example"],
+                                  outcome="advanced")
+        # Throwaway keys in a temporary folder, never a real issuing key.
+        for name in ("keys", "other"):
+            self.assertEqual(call("keygen", "--out", str(self.dir / name))[0], 0)
+        self.key = self.dir / "keys" / "private.pem"
+        self.public = self.dir / "keys" / "public.pem"
+        self.assertEqual(call("sign", str(self.report), "--key", str(self.key))[0], 0)
+        self.pdf = self.dir / "report.pdf"
+        self.pdf_sig = self.dir / "report.pdf.sig"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def render(self, key=None):
+        with mock.patch.dict(os.environ, EPOCH):
+            return call("report", str(self.report), "--pdf", str(self.pdf),
+                        "--key", str(key or self.key))
+
+    def verify_pdf(self, pubkey=None):
+        return call("verify", str(self.pdf), "--sig", str(self.pdf_sig),
+                    "--pubkey", str(pubkey or self.public))
+
+    def test_round_trip(self):
+        code, out, err = self.render()
+        self.assertEqual(code, 0, err)
+        key = json.loads(self.pdf_sig.read_bytes())["key_fingerprint"]
+        self.assertIn(f"signed by key {key}", out)
+        code, out, err = self.verify_pdf()
+        self.assertEqual((code, out.strip()), (0, f"valid, issued by key {key}"), err)
+        # The PDF names the key and how to check both files.
+        text = pdf_text(self.pdf.read_bytes())
+        self.assertIn(key, text)
+        self.assertIn("fairproof verify report.json --sig report.json.sig --pubkey "
+                      "public.pem", text)
+        self.assertIn("fairproof verify report.pdf --sig report.pdf.sig --pubkey "
+                      "public.pem", text)
+        self.assertNotIn("Unsigned", text)
+        # The JSON report's own signature still verifies.
+        self.assertEqual(call("verify", str(self.report), "--sig",
+                              str(self.report) + ".sig", "--pubkey", str(self.public))[0], 0)
+
+    def test_edited_pdf_or_wrong_key_fails(self):
+        self.assertEqual(self.render()[0], 0)
+        self.assertEqual(self.verify_pdf(self.dir / "other" / "public.pem")[0], 1)
+        data = self.pdf.read_bytes()
+        middle = len(data) // 2
+        self.pdf.write_bytes(data[:middle] + bytes([data[middle] ^ 1]) + data[middle + 1:])
+        code, _, err = self.verify_pdf()
+        self.assertEqual(code, 1)
+        self.assertIn("edited after signing", err)
+
+    def test_report_signature_must_match_the_key(self):
+        # The report was signed by keys/, not other/.
+        code, _, err = self.render(self.dir / "other" / "private.pem")
+        self.assertEqual(code, 1)
+        self.assertIn("names key", err)
+        # An edited report no longer matches its signature.
+        self.report.write_bytes(self.report.read_bytes().replace(b'"selected":3', b'"selected":4'))
+        code, _, err = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn("does not match", err)
+        # No signature file at all.
+        Path(str(self.report) + ".sig").unlink()
+        code, _, err = self.render()
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read signature file", err)
+        self.assertFalse(self.pdf.exists())
+        self.assertFalse(self.pdf_sig.exists())
+
+    def test_existing_pdf_signature_is_kept_and_no_pdf_left(self):
+        self.pdf_sig.write_bytes(b"keep")
+        code, _, err = self.render()
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite", err)
+        self.assertEqual(self.pdf_sig.read_bytes(), b"keep")
+        self.assertFalse(self.pdf.exists())
+
+
+class MissingPdfExtraTests(unittest.TestCase):
+    def test_pdf_without_extra_explains_install(self):
+        blocked = {name: None for name in list(sys.modules) if name.startswith("reportlab")}
+        blocked["reportlab"] = None
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(sys.modules, blocked):
+            report = make_report(folder, DATA, "g")
+            pdf = Path(folder) / "report.pdf"
+            code, _, err = call("report", str(report), "--pdf", str(pdf))
+            self.assertEqual(code, 2)
+            self.assertIn("pip install 'fairproof[pdf]'", err)
+            self.assertFalse(pdf.exists())
+            # The plain-language reading needs no extra.
+            code, out, _ = call("report", str(report))
+            self.assertEqual(code, 0)
+            self.assertIn("The reference is g = B", out)
