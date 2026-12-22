@@ -38,6 +38,12 @@ def minimal_pdf():
     return bytes(out)
 
 
+def appended_xref(offset):
+    """A cross-reference section, trailer and %%EOF placed at offset in a file."""
+    return (b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\n"
+            b"startxref\n%d\n%%%%EOF\n" % offset)
+
+
 class CliTests(unittest.TestCase):
     def invoke(self, csv, *extra):
         from fairproof import main
@@ -472,6 +478,7 @@ class SigningTests(unittest.TestCase):
         report = json.loads(self.report.read_bytes())
         good = self.report.read_bytes()
         pdf = minimal_pdf()
+        xref = pdf.index(b"\nxref\n") + 1
         for data in [
             b"not json at all",
             json.dumps(report, indent=2).encode("utf-8"),
@@ -492,6 +499,23 @@ class SigningTests(unittest.TestCase):
             pdf + b"We certify compliance.\n",
             pdf + b"%%EOF",
             pdf.replace(b"%%EOF", b"%%EOR"),
+            # An "object" at the startxref offset with no cross-reference behind it.
+            b"%PDF-1.4\n1 0 obj\nWe certify compliance.\nendobj\nstartxref\n9\n%%EOF\n",
+            # The words xref and trailer inside prose.
+            b"%PDF-1.4\nWe certify compliance.\nendobj\nxref trailer\nstartxref\n39\n%%EOF\n",
+            # Text after a real PDF's %%EOF that points back at its xref table.
+            pdf + b"We certify compliance.\nstartxref\n%d\n%%%%EOF\n" % xref,
+            # The same, dressed up as a second revision with its own xref table.
+            pdf + b"We certify compliance.\n" + appended_xref(len(pdf) + 23),
+            # A table whose entries, /Size or startxref do not line up with the file.
+            pdf.replace(b"2 0 obj", b"7 0 obj", 1),
+            pdf.replace(b"endobj\n2 0 obj", b"\n2 0 obj", 1),
+            pdf.replace(b"0000000009 00000 n", b"0000000010 00000 n", 1),
+            pdf.replace(b"/Size 4", b"/Size 5", 1),
+            pdf.replace(b"/Size 4", b"/Sizes 4", 1),
+            pdf.replace(b"startxref\n%d" % xref, b"startxref\n%d" % (xref + 1), 1),
+            pdf.replace(b"xref\n0 4", b"xref\n1 4", 1),
+            pdf.replace(b"trailer\n<<", b"trailer\nWe certify compliance.\n<<", 1),
         ]:
             with self.subTest(data=data[:24] + b"..." + data[-24:]):
                 self.sign_bytes(data)
@@ -718,6 +742,9 @@ class ReadingTests(unittest.TestCase):
             "not a report": b'{"rows":[]}',
             "row missing a field": json.dumps(
                 {**report, "rows": [{"group": {"g": "A"}, "status": "comparison"}]}).encode(),
+            "reference is a list": json.dumps(
+                {**report, "rows": [{**row, "reference": [1, 2]}
+                                    for row in report["rows"]]}).encode(),
         }
         for name, data in cases.items():
             with self.subTest(name):
@@ -730,6 +757,32 @@ class ReadingTests(unittest.TestCase):
         code, _, err = call("report", str(good), "--key", "k.pem")
         self.assertEqual(code, 2)
         self.assertIn("needs --pdf", err)
+        # A --pdf path with no file name is a usage error, not a traceback.
+        for path in ["", "."]:
+            with self.subTest(pdf=path):
+                code, out, err = call("report", str(good), "--pdf", path)
+                self.assertEqual(code, 2)
+                self.assertIn("--pdf needs a file name", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(out, "")
+
+    def test_report_rejects_a_note_that_is_not_text(self):
+        report = json.loads(make_report(self.dir, DATA, "g").read_bytes())
+        self.assertIn("comparison", [row["status"] for row in report["rows"]])
+        pdf = self.dir / "out.pdf"
+        for value in [123, True, ["x"], {"x": 1}]:
+            rows = [{**row, "uncertainty": value} if row["status"] == "comparison" else row
+                    for row in report["rows"]]
+            path = self.dir / "bad.json"
+            path.write_bytes(json.dumps({**report, "rows": rows}).encode())
+            for extra in [(), ("--pdf", str(pdf))]:
+                with self.subTest(value=value, extra=extra):
+                    code, out, err = call("report", str(path), *extra)
+                    self.assertEqual(code, 2)
+                    self.assertIn("malformed report", err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(out, "")
+                    self.assertFalse(pdf.exists())
 
 
 class WordingGuardTests(unittest.TestCase):
@@ -951,13 +1004,23 @@ class PdfSigningTests(unittest.TestCase):
 
         self.assertEqual(self.render()[0], 0)
         key = serialization.load_pem_private_key(self.key.read_bytes(), password=None)
-        data = self.pdf.read_bytes() + b"We certify compliance.\n"
-        self.pdf.write_bytes(data)
-        self.pdf_sig.write_bytes(canonical(signature_record(key, data, serialization)))
-        code, out, err = self.verify_pdf()
-        self.assertEqual(code, 2)
-        self.assertIn("not a canonical FairProof schema 1 report or a PDF", err)
-        self.assertEqual(out, "")
+        pdf = self.pdf.read_bytes()
+        xref = int(re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", pdf)[1])
+        text = b"We certify compliance.\n"
+        for extra in [text,
+                      # Point a new startxref back at the real xref table.
+                      text + b"startxref\n%d\n%%%%EOF\n" % xref,
+                      # Or add an xref section of its own after the text.
+                      text + appended_xref(len(pdf) + len(text))]:
+            with self.subTest(extra=extra):
+                data = pdf + extra
+                self.pdf.write_bytes(data)
+                self.pdf_sig.write_bytes(canonical(signature_record(key, data,
+                                                                    serialization)))
+                code, out, err = self.verify_pdf()
+                self.assertEqual(code, 2)
+                self.assertIn("not a canonical FairProof schema 1 report or a PDF", err)
+                self.assertEqual(out, "")
 
     def test_non_canonical_report_is_not_signed(self):
         from cryptography.hazmat.primitives import serialization

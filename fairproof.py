@@ -150,13 +150,16 @@ def table_rows(rows, name=label):
             table.append([group, *(["-"] * 8), "suppressed"])
             continue
         ratio, p, interval = row["impact_ratio"], row["p_value"], row["interval"]
+        note = "reference" if row["status"] == "reference" else row["uncertainty"]
+        if note is not None and not isinstance(note, str):
+            raise TypeError("uncertainty must be a string or null")
         table.append([
             group, str(row["count"]), str(row["selected"]), f"{row['rate']:.2%}",
             name(row["reference"]), "-" if ratio is None else f"{ratio:.4g}",
             {True: "yes", False: "no", None: "-"}[row["four_fifths_flag"]],
             "-" if p is None else f"{p:.4g}",
             "-" if interval is None else f"[{interval[0]:.4g}, {interval[1]:.4g}]",
-            "reference" if row["status"] == "reference" else row["uncertainty"] or "",
+            note or "",
         ])
     return table
 
@@ -382,31 +385,67 @@ def read_signature(path):
     return claimed, signature
 
 
+PDF_WHITESPACE = b"\x00\t\n\f\r "
 PDF_SPACE = rb"[\x00\t\n\f\r ]"
+PDF_EOL = rb"(?:\r\n|\r|\n)"
 PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-7]|2\.0)[\r\n]")
 PDF_TAIL = re.compile(rb"[\r\n]startxref" + PDF_SPACE + rb"+(\d{1,10})" + PDF_SPACE
                       + rb"+%%EOF" + PDF_SPACE + rb"*\Z")
-PDF_XREF_STREAM = re.compile(rb"\d+" + PDF_SPACE + rb"+\d+" + PDF_SPACE + rb"+obj\b")
+PDF_XREF = re.compile(rb"xref[\t ]*" + PDF_EOL + rb"0 ([1-9]\d{0,6})[\t ]*" + PDF_EOL)
+PDF_ENTRY = re.compile(rb"(\d{10}) (\d{5}) ([fn])(?: \r| \n|\r\n)")
+PDF_TRAILER = re.compile(rb"trailer" + PDF_SPACE + rb"*<<(.*)>>", re.DOTALL)
+PDF_SIZE = re.compile(rb"/Size" + PDF_SPACE + rb"+(\d{1,10})(?![\d.])")
 
 
 def is_pdf(data):
-    """True only for bytes laid out as a whole PDF file.
+    """True only for bytes laid out as a whole, single-revision PDF file.
 
-    That is a versioned header, at least one object, and a final startxref that
-    points at a cross-reference table (with its trailer) or stream, followed by
-    %%EOF with nothing but whitespace after it.
+    FairProof's PDFs come from ReportLab, which writes one cross-reference table
+    and no cross-reference streams, so that is all this accepts: a versioned
+    header; exactly one %%EOF, at the end, with only whitespace after it; a final
+    startxref that points at a line "xref" with one subsection from object 0;
+    20-byte entries, each in-use one pointing at the start of a line
+    "<number> <generation> obj" with an endobj before the next object or the
+    xref; and then a trailer dictionary whose /Size is the number of entries.
     """
-    if not PDF_HEADER.match(data) or b"endobj" not in data:
+    if not PDF_HEADER.match(data) or data.count(b"%%EOF") != 1:
         return False
     tail = PDF_TAIL.search(data, max(0, len(data) - 1024))
     if tail is None:
         return False
-    offset = int(tail.group(1))
-    if not 0 < offset < tail.start():
+    xref = int(tail.group(1))
+    if not 0 < xref < tail.start() or data[xref - 1] not in b"\r\n":
         return False
-    if data.startswith(b"xref", offset):
-        return b"trailer" in data[offset:tail.start()]
-    return PDF_XREF_STREAM.match(data, offset) is not None
+    table = PDF_XREF.match(data, xref)
+    if table is None:
+        return False
+    size, at = int(table.group(1)), table.end()
+    if at + 20 * size > tail.start():
+        return False
+    places = []
+    for number in range(size):
+        entry = PDF_ENTRY.match(data, at)
+        if entry is None:
+            return False
+        at = entry.end()
+        place, generation, kind = int(entry.group(1)), int(entry.group(2)), entry.group(3)
+        if number == 0 or kind == b"f":
+            if number == 0 and kind != b"f":
+                return False
+            continue
+        if not (0 < place < xref and data[place - 1] in b"\r\n"
+                and data.startswith(b"%d %d obj" % (number, generation), place)):
+            return False
+        places.append(place)
+    # Each object ends before the next one starts (one pass over the bytes).
+    places.sort()
+    for start, end in zip(places, places[1:] + [xref]):
+        if data.find(b"endobj", start, end) == -1:
+            return False
+    trailer = PDF_TRAILER.fullmatch(data[at:tail.start()].strip(PDF_WHITESPACE))
+    if trailer is None:
+        return False
+    return bool(places) and PDF_SIZE.findall(trailer.group(1)) == [b"%d" % size]
 
 
 def verify(args):
@@ -717,6 +756,8 @@ def report_command(args, parser):
         parser.error("--key signs the PDF, so it needs --pdf")
     if args.sig and not args.key:
         parser.error("--sig needs --key")
+    if args.pdf is not None and not args.pdf.name:
+        parser.error("--pdf needs a file name")
     data = read_bytes(args.report, "report")
     try:
         report, text = load_json(data)
@@ -734,7 +775,7 @@ def report_command(args, parser):
     try:
         sections = reading(report)
         table_rows(report["rows"], describer(report["groups"]))
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (LookupError, TypeError, ValueError, AttributeError):
         fail(2, f"malformed report {args.report}: a row is missing a field "
                 "or has one of the wrong type")
     if not args.pdf:
