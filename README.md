@@ -1,13 +1,13 @@
-# FairProof
+# Evenways
 
 Compare selection rates in a CSV of automated decisions. The command runs locally
 and prints results to standard output. It makes no network calls and collects no
-telemetry.
+telemetry. The project and its command are named `fairproof`.
 
-New to FairProof? [docs/QUICKSTART.md](docs/QUICKSTART.md) goes from install to
+New to Evenways? [docs/QUICKSTART.md](docs/QUICKSTART.md) goes from install to
 reading each column on a synthetic hiring example.
 
-Nothing here is legal advice, and FairProof makes no compliance claim until a lawyer has reviewed its wording.
+Nothing here is legal advice, and Evenways makes no compliance claim until a lawyer has reviewed its wording.
 
 ## Run
 
@@ -119,8 +119,8 @@ fairproof verify report.json --sig report.json.sig --pubkey keys/public.pem
   nor a PDF.
 
 Check the fingerprint against one you got from the issuer some other way: a
-signature only shows which key signed, not who holds that key. FairProof has
-not yet published an issuing key, so no report is signed by FairProof yet.
+signature only shows which key signed, not who holds that key. Evenways has
+not yet published an issuing key, so no report is signed by Evenways yet.
 
 ## Plain-language reading and PDF report
 
@@ -181,4 +181,4 @@ unless the `sign` extra is installed, and PDF tests unless the `pdf` extra is.
 
 ## Licence
 
-FairProof is released under the MIT licence; see [LICENSE](LICENSE).
+Evenways is released under the MIT licence; see [LICENSE](LICENSE).

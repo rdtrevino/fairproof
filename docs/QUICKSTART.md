@@ -1,6 +1,6 @@
-# FairProof quickstart
+# Evenways quickstart
 
-FairProof compares selection rates between groups in a CSV of hiring decisions.
+Evenways compares selection rates between groups in a CSV of hiring decisions.
 It runs on your machine, prints to standard output, makes no network calls and
 collects no telemetry. This page takes you from install to reading every column.
 
