@@ -6,8 +6,9 @@ telemetry. The project and its command are named `fairproof`.
 
 New to Evenways? [docs/QUICKSTART.md](docs/QUICKSTART.md) goes from install to
 reading each column on a synthetic hiring example.
-[docs/SAMPLE-REPORT.md](docs/SAMPLE-REPORT.md) shows, on invented data, what a planned
-paid report looks like. It is not on sale yet.
+[docs/SAMPLE-REPORT.md](docs/SAMPLE-REPORT.md) shows a full report that this free
+tool made from invented data, and says what a planned paid version would add. The
+paid version is not on sale yet.
 
 Nothing here is legal advice, and Evenways makes no compliance claim until a lawyer has reviewed its wording.
 

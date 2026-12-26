@@ -14,6 +14,17 @@ an audit, and nothing here is legal advice.
 **[Open the sample PDF](sample-report-invented-data.pdf)**. It is unsigned. It
 shows a SHA-256 checksum of the results file it was made from.
 
+## What the $149 would add
+
+- **The report itself is free.** Anyone who runs the free tool gets this same
+  report, including the PDF and the plain-language reading.
+- **The planned $149 version is the same report, issued by Evenways.** A customer
+  you send it to could check that it came from us and has not been changed since.
+  That needs an issuing key that we have published, and there isn't one yet.
+- **You would send us only the summary results file**, not your file of decisions.
+  So we could not confirm that the decisions behind it are complete or correct,
+  and the report would say so.
+
 ## What this sample shows
 
 The invented screen advanced some candidates and not others. The report compares
