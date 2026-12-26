@@ -204,7 +204,7 @@ def load_json(data):
 
 
 def report_problem(report):
-    """Say why report is not a schema 1 FairProof report, or return None."""
+    """Say why report is not a schema 1 Evenways report, or return None."""
     if not isinstance(report, dict):
         return "expected a JSON object"
     version = report.get("schema_version")
@@ -326,7 +326,7 @@ def sign(args):
         fail(2, f"malformed report {args.report}: not strict UTF-8 JSON ({exc})")
     problem = report_problem(report)
     if problem:
-        fail(2, f"malformed report {args.report}: not a FairProof schema "
+        fail(2, f"malformed report {args.report}: not an Evenways schema "
                 f"{SCHEMA_VERSION} report ({problem})")
     if text != data:
         fail(2, f"report {args.report} is not in canonical form; "
@@ -400,7 +400,7 @@ PDF_SIZE = re.compile(rb"/Size" + PDF_SPACE + rb"+(\d{1,10})(?![\d.])")
 def is_pdf(data):
     """True only for bytes laid out as a whole, single-revision PDF file.
 
-    FairProof's PDFs come from ReportLab, which writes one cross-reference table
+    Evenways PDFs come from ReportLab, which writes one cross-reference table
     and no cross-reference streams, so that is all this accepts: a versioned
     header; exactly one %%EOF, at the end, with only whitespace after it; a final
     startxref that points at a line "xref" with one subsection from object 0;
@@ -474,7 +474,7 @@ def verify(args):
         report = text = None
     if (text != data or report_problem(report)) and not is_pdf(data):
         fail(2, f"malformed report {args.report}: the signature matches, but the bytes "
-                f"are not a canonical FairProof schema {SCHEMA_VERSION} report or a PDF")
+                f"are not a canonical Evenways schema {SCHEMA_VERSION} report or a PDF")
     print(f"valid, issued by key {actual}")
 
 
@@ -657,9 +657,10 @@ def signature_text(signed):
     return [
         [("The JSON report and this PDF are each signed with Ed25519 by key ", False),
          (key, True), (".", False)],
-        [("To check the JSON report, install FairProof with its sign extra and run ",
-          False), (f"fairproof verify {report_name} --sig {report_sig} --pubkey "
-                   "public.pem", True), (".", False)],
+        [("To check the JSON report, install Evenways (its package and command are named "
+          "fairproof) with the sign extra and run ", False),
+         (f"fairproof verify {report_name} --sig {report_sig} --pubkey public.pem",
+          True), (".", False)],
         [("To check this PDF, run ", False),
          (f"fairproof verify {pdf_name} --sig {pdf_sig} --pubkey public.pem", True),
          (". Each prints \"valid, issued by key\" and the fingerprint above when the "
@@ -679,8 +680,8 @@ def pdf_sections(report, report_name, digest, date, signed):
         f"Report file: {report_name}",
         f"SHA-256 of the report file: {digest}",
         f"Date: {date} (UTC)",
-        f"Tool version: fairproof {report['tool_version']} computed the results; "
-        f"fairproof {__version__} made this PDF.",
+        f"Tool version: Evenways (fairproof) {report['tool_version']} computed the "
+        f"results; Evenways (fairproof) {__version__} made this PDF.",
         f"Outcome column: {report['outcome']}. Group columns: "
         f"{', '.join(report['groups'])}. Minimum group size: {report['min_cell']}.",
     ]
@@ -743,7 +744,7 @@ def render_pdf(report, report_name, digest, date, signed, lib):
         lib["SimpleDocTemplate"](
             buffer, pagesize=lib["letter"], leftMargin=54, rightMargin=54, topMargin=54,
             bottomMargin=54, title="Statistical disparity report",
-            creator=f"fairproof {__version__}", invariant=int(repeatable),
+            creator=f"Evenways (fairproof) {__version__}", invariant=int(repeatable),
         ).build(story)
     except lib["LayoutError"]:
         fail(2, f"cannot lay out a PDF of {report_name}: some text is too large "
@@ -765,7 +766,7 @@ def report_command(args, parser):
         fail(2, f"malformed report {args.report}: not strict UTF-8 JSON ({exc})")
     problem = report_problem(report)
     if problem:
-        fail(2, f"malformed report {args.report}: not a FairProof schema "
+        fail(2, f"malformed report {args.report}: not an Evenways schema "
                 f"{SCHEMA_VERSION} report ({problem})")
     # A signed PDF tells the reader to verify the JSON, and verify only accepts
     # the canonical bytes, so never sign a PDF of any other form.

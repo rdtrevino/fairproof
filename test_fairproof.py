@@ -522,7 +522,7 @@ class SigningTests(unittest.TestCase):
                 code, out, err = self.verify()
                 self.assertEqual(code, 2)
                 self.assertIn("the signature matches", err)
-                self.assertIn("not a canonical FairProof schema 1 report", err)
+                self.assertIn("not a canonical Evenways schema 1 report", err)
                 self.assertEqual(out, "")
         # The same check passes for a real report, and a whole PDF with only
         # whitespace after %%EOF, signed the same way.
@@ -615,7 +615,8 @@ HAS_PDF = importlib.util.find_spec("reportlab") is not None
 EXAMPLE = Path(__file__).with_name("examples") / "screening.csv"
 EPOCH = {"SOURCE_DATE_EPOCH": "1766361600"}  # 2025-12-22 UTC
 # Words the reading and the PDF must never use (offer.md launch stop conditions).
-# FairProof, the product name, is allowed; "fair" and "fairness" are not.
+# The product name, Evenways, and the command name, fairproof, are allowed; "fair" and
+# "fairness" are not.
 BANNED = re.compile(r"audit|certified|certification|compliant|compliance|admt-ready"
                     r"|unbiased|anonymi|de-identif|privacy protection|legal|lending|loan"
                     r"|\bfair\b|\bfairness\b", re.IGNORECASE)
@@ -792,7 +793,7 @@ class WordingGuardTests(unittest.TestCase):
                      "lending", "loan", "certified", "certification", "compliant",
                      "unbiased"]:
             self.assertRegex(word, BANNED)
-        self.assertIsNone(BANNED.search("FairProof fairproof unfair-ish"))
+        self.assertIsNone(BANNED.search("Evenways fairproof unfair-ish"))
 
     def test_reading_and_pdf_text_use_no_banned_words(self):
         from fairproof import LIMITS, pdf_sections, reading_text
@@ -863,13 +864,15 @@ class PdfTests(unittest.TestCase):
         for expected in [
             "Statistical disparity report",
             "Report file: report.json", f"SHA-256 of the report file: {digest}",
-            "Date: 2025-12-22 (UTC)", f"fairproof {__version__} made this PDF",
+            "Date: 2025-12-22 (UTC)", f"Evenways (fairproof) {__version__} made this PDF",
             "Results", "95% ratio interval", "0.4667", "[0.1719, 1.284]", "suppressed",
             "Plain-language reading", "these tests found a gap of this size",
             "Methods", "Beta(1,1)", "Limits", "statistics on the buyer's data only",
             "Signature", "Unsigned. This PDF carries no signature",
         ]:
             self.assertIn(expected, text)
+        self.assertNotIn("FairProof", text)
+        self.assertIn(f"/Creator (Evenways \\(fairproof\\) {__version__})".encode(), data)
         self.assertNotIn(b"/CreationDate (D:2000", data)
         self.assertIn(b"/CreationDate (D:20251222", data)
 
@@ -960,6 +963,8 @@ class PdfSigningTests(unittest.TestCase):
         # The PDF names the key and how to check both files.
         text = pdf_text(self.pdf.read_bytes())
         self.assertIn(key, text)
+        self.assertIn("install Evenways (its package and command are named fairproof)", text)
+        self.assertNotIn("FairProof", text)
         self.assertIn("fairproof verify report.json --sig report.json.sig --pubkey "
                       "public.pem", text)
         self.assertIn("fairproof verify report.pdf --sig report.pdf.sig --pubkey "
@@ -1019,7 +1024,7 @@ class PdfSigningTests(unittest.TestCase):
                                                                     serialization)))
                 code, out, err = self.verify_pdf()
                 self.assertEqual(code, 2)
-                self.assertIn("not a canonical FairProof schema 1 report or a PDF", err)
+                self.assertIn("not a canonical Evenways schema 1 report or a PDF", err)
                 self.assertEqual(out, "")
 
     def test_non_canonical_report_is_not_signed(self):
