@@ -35,13 +35,15 @@ FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 def read_decisions(path, outcome, groups):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream, strict=True)
-        header = next(reader, [])
+        header = [name.strip() for name in next(reader, [])]
         if not header or len(set(header)) != len(header) or "" in header:
             raise ValueError("expected a header with distinct, nonempty column names")
         for name in [outcome, *groups]:
             if name not in header:
-                raise ValueError(f"missing column {name!r}")
+                found = ", ".join(map(repr, header))
+                raise ValueError(f"missing column {name!r}. Columns found: {found}")
         counts = Counter()
+        excluded = 0
         for row in reader:
             if not row:
                 continue
@@ -53,10 +55,15 @@ def read_decisions(path, outcome, groups):
                 raise ValueError(f"line {reader.line_num}: outcome must be 0 or 1")
             values = tuple(record[name].strip() for name in groups)
             if not all(values):
-                raise ValueError(f"line {reader.line_num}: missing group value")
+                excluded += 1
+                continue
             counts[values, int(selected)] += 1
+        if excluded:
+            # Keep stdout and the schema-1 report clean for existing verifiers.
+            noun = "row" if excluded == 1 else "rows"
+            print(f"Excluded {excluded} {noun} with missing group values.", file=sys.stderr)
         if not counts:
-            raise ValueError("expected at least one decision")
+            raise ValueError("expected at least one decision with all group values")
         return counts
 
 
@@ -151,8 +158,6 @@ def table_rows(rows, name=label):
             continue
         ratio, p, interval = row["impact_ratio"], row["p_value"], row["interval"]
         note = "reference" if row["status"] == "reference" else row["uncertainty"]
-        if note is not None and not isinstance(note, str):
-            raise TypeError("uncertainty must be a string or null")
         table.append([
             group, str(row["count"]), str(row["selected"]), f"{row['rate']:.2%}",
             name(row["reference"]), "-" if ratio is None else f"{ratio:.4g}",
@@ -203,6 +208,72 @@ def load_json(data):
         raise ValueError("nested too deeply") from None
 
 
+VISIBLE_FIELDS = {"group", "status", "reference", "count", "selected", "rate",
+                  "impact_ratio", "four_fifths_flag", "p_value", "interval",
+                  "uncertainty", "result"}
+
+
+def number(value, maximum=1):
+    # Exclude bool and integers too large for the numeric formatters.
+    return type(value) in (int, float) and 0 <= value <= maximum
+
+
+def group_mapping(value):
+    return (isinstance(value, dict) and bool(value)
+            and all(isinstance(v, str) and v.strip() for v in value.values()))
+
+
+def row_problem(row, groups):
+    if not isinstance(row, dict) or row.get("status") not in ROW_STATUSES:
+        return "expected a row object with a known status"
+    group = row.get("group")
+    if not group_mapping(group) or not group.keys() <= groups:
+        return "group must map group columns to nonempty strings"
+    if row["status"] == "suppressed":
+        if row.keys() != {"group", "status"}:
+            return "suppressed rows must contain only group and status"
+        return None
+    if row.keys() != VISIBLE_FIELDS:
+        return "expected exactly the fields " + ", ".join(sorted(VISIBLE_FIELDS))
+    reference = row["reference"]
+    if not group_mapping(reference) or reference.keys() != group.keys():
+        return "reference must map the same columns as group to nonempty strings"
+    count, selected = row["count"], row["selected"]
+    if type(count) is not int or count < 1:
+        return "count must be a positive integer"
+    if type(selected) is not int or not 0 <= selected <= count:
+        return "selected must be an integer between zero and count"
+    if not number(row["rate"]):
+        return "rate must be a number between zero and one"
+    ratio = row["impact_ratio"]
+    if ratio is not None and not number(ratio):
+        return "impact_ratio must be null or a number between zero and one"
+    if row["status"] == "reference":
+        if reference != group:
+            return "a reference row must name its own group"
+        if any(row[k] is not None for k in ("four_fifths_flag", "p_value", "interval",
+                                            "uncertainty", "result")):
+            return "comparison fields must be null on a reference row"
+        return None
+
+    if not number(row["p_value"]):
+        return "p_value must be a number between zero and one"
+    interval = row["interval"]
+    if (not isinstance(interval, list) or len(interval) != 2
+            or not all(number(v, sys.float_info.max) for v in interval)
+            or interval[0] > interval[1]):
+        return "interval must contain two ordered, nonnegative finite numbers"
+    if row["uncertainty"] is not None and not isinstance(row["uncertainty"], str):
+        return "uncertainty must be a string or null"
+    flag, result = row["four_fifths_flag"], row["result"]
+    if ratio is None:
+        if flag is not None or result is not None:
+            return "four_fifths_flag and result must be null for an undefined ratio"
+    elif not isinstance(flag, bool) or not isinstance(result, str):
+        return "expected a boolean four_fifths_flag and a string result"
+    return None
+
+
 def report_problem(report):
     """Say why report is not a schema 1 Evenways report, or return None."""
     if not isinstance(report, dict):
@@ -219,14 +290,19 @@ def report_problem(report):
         return "tool_version and outcome must be strings"
     if not isinstance(groups, list) or not groups or not all(isinstance(g, str) for g in groups):
         return "groups must be a nonempty list of strings"
+    columns = set(groups)
+    if len(columns) != len(groups) or report["outcome"] in columns:
+        return "expected distinct group and outcome columns"
     if type(min_cell) is not int or min_cell < 1:
         return "min_cell must be an integer of at least 1"
     if not isinstance(rows, list):
         return "rows must be a list"
-    for row in rows:
-        if (not isinstance(row, dict) or row.get("status") not in ROW_STATUSES
-                or not isinstance(row.get("group"), dict)):
-            return "each row needs a group object and a known status"
+    if not rows:
+        return "rows cannot be empty"
+    for index, row in enumerate(rows, 1):
+        problem = row_problem(row, columns)
+        if problem:
+            return f"row {index}: {problem}"
     return None
 
 
@@ -471,10 +547,13 @@ def verify(args):
     try:
         report, text = load_json(data)
     except ValueError:
-        report = text = None
-    if (text != data or report_problem(report)) and not is_pdf(data):
+        problem = "expected strict UTF-8 JSON or a PDF"
+    else:
+        problem = report_problem(report) if text == data else "JSON is not in canonical form"
+    if problem and not is_pdf(data):
         fail(2, f"malformed report {args.report}: the signature matches, but the bytes "
-                f"are not a canonical Evenways schema {SCHEMA_VERSION} report or a PDF")
+                f"are not a canonical Evenways schema {SCHEMA_VERSION} report or a PDF "
+                f"({problem})")
     print(f"valid, issued by key {actual}")
 
 
@@ -685,8 +764,12 @@ def pdf_sections(report, report_name, digest, date, signed):
         f"Outcome column: {report['outcome']}. Group columns: "
         f"{', '.join(report['groups'])}. Minimum group size: {report['min_cell']}.",
     ]
+    limits = list(LIMITS)
+    if signed is not None:
+        limits.append("When issuing a signed report, Evenways sees only the summary results "
+                      "and cannot confirm the underlying decisions.")
     return [("Details", details), *reading(report), ("Methods", METHODS),
-            ("Limits", LIMITS)], signature_text(signed)
+            ("Limits", limits)], signature_text(signed)
 
 
 def render_pdf(report, report_name, digest, date, signed, lib):
@@ -773,14 +856,8 @@ def report_command(args, parser):
     if args.key and text != data:
         fail(2, f"report {args.report} is not in canonical form, so fairproof verify "
                 "would reject it; write it with fairproof run ... --out <file>")
-    try:
-        sections = reading(report)
-        table_rows(report["rows"], describer(report["groups"]))
-    except (LookupError, TypeError, ValueError, AttributeError):
-        fail(2, f"malformed report {args.report}: a row is missing a field "
-                "or has one of the wrong type")
     if not args.pdf:
-        sys.stdout.write(reading_text(sections))
+        sys.stdout.write(reading_text(reading(report)))
         return
     lib = load_pdf()
     date = report_date()
