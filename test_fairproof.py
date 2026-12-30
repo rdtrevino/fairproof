@@ -131,8 +131,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(b["p_value"], 1)
         self.assertGreater(b["interval"][1], 1)
 
+    def test_export_headers_and_missing_groups(self):
+        from fairproof import canonical
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "export.csv"
+            report = path.with_suffix(".json")
+            path.write_text("\ufeff g , site , y \n" + " A , HQ , 1 \n" * 5
+                            + " ,HQ,0\nB,,1\n,,1\n", encoding="utf-8")
+            args = ("run", str(path), "--group", "g", "--group", "site", "--outcome", "y")
+            for extra in [(), ("--json",), ("--out", str(report))]:
+                code, out, err = call(*args, *extra)
+                self.assertEqual(code, 0, err)
+                self.assertIn("Excluded 3 rows with missing group values", err)
+                if extra == ("--json",):
+                    data = json.loads(out)
+                    self.assertEqual([r["group"] for r in data["rows"]],
+                                     [{"g": "A"}, {"site": "HQ"}, {"g": "A", "site": "HQ"}])
+                    self.assertTrue(all(r["count"] == r["selected"] == 5 for r in data["rows"]))
+            self.assertEqual(report.read_bytes(), canonical(data))
+            self.assertIn("nothing to compare", call("report", str(report))[1])
+
+    def test_missing_columns_list_actual_headers(self):
+        for missing, header in [("g", "team, y "), ("y", " g ,advanced")]:
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as error:
+                self.invoke(header + "\nA,1\n")
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"missing column {missing!r}", err.getvalue())
+            for name in header.split(","):
+                self.assertIn(repr(name.strip()), err.getvalue())
+
     def test_invalid_inputs_are_cli_errors(self):
         for csv, extra in [
+            ("", []), ("g,y\nA\n", []), ("g, g ,y\nA,B,1\n", []),
+            ("g,  ,y\nA,B,1\n", []), ("g,y\n ,0\n,1\n", []),
             ("g,y\nA,2\n", []), ("g,y\n,0\n", []), ("g,y\nA,0,x\n", []),
             ("g,y\n", []), ("g,g,y\nA,B,0\n", []), ("g,x\nA,0\n", []),
             ("g,y\nA,0\n", ["--min-cell", "0"]), ("g,y\nA,0\n", ["--group", "g"]),
@@ -457,8 +489,57 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("malformed report", err)
                 self.assertIn(reason, err)
+                self.assertNotIn("FairProof", err)
+                if reason != "not strict UTF-8 JSON":
+                    self.assertIn("not an Evenways schema 1 report", err)
                 self.assertNotIn("Traceback", err)
                 self.assertFalse(self.sig.exists())
+
+    def test_malformed_rows_rejected_even_with_matching_signature(self):
+        original = self.report.read_bytes()
+        pdf = self.dir / "bad.pdf"
+        cases = {
+            "group": [None, [], {}, {"g": False}, {"other": "A"}],
+            "reference": [None, 1, True, [], "B", {}, {"other": "B"},
+                          *({"g": x} for x in [[], {}, 1, True, None])],
+            "count": [-1, 0, 1, True, 5.0, "5"],
+            "selected": [-1, 6, False, 2.0],
+            "rate": [-0.1, 1.1, True, "0.4", float("nan"), float("inf")],
+            "impact_ratio": [-1, True, "1", float("-inf")],
+            "p_value": [None, False, -0.1, 1.1],
+            "four_fifths_flag": [1, "yes", []],
+            "interval": [None, {}, [], [1], [1, 2, 3], [-1, 2], [2, 1],
+                         [True, 1], [0, "2"], [0, 10**400]],
+            "uncertainty": [[], {}, 1, True],
+            "result": [False, 1, []],
+            "status": [None, [], "suppressed"],
+        }
+        for field, values in cases.items():
+            for value in [*values, ...]:
+                with self.subTest(field=field, value=value):
+                    report = json.loads(original)
+                    row = report["rows"][0]
+                    if value is ...:
+                        del row[field]
+                    else:
+                        row[field] = value
+                    data = (json.dumps(report, sort_keys=True, separators=(",", ":"))
+                            + "\n").encode()
+                    self.report.write_bytes(data)
+                    for code, out, err in [call("report", str(self.report), "--pdf", str(pdf)),
+                                           self.sign()]:
+                        self.assertEqual((code, out), (2, ""), err)
+                        self.assertIn("malformed report", err)
+                        self.assertNotIn("FairProof", err)
+                        if "not strict UTF-8 JSON" not in err:
+                            self.assertIn("not an Evenways schema 1 report", err)
+                    self.assertFalse(pdf.exists())
+                    self.assertFalse(self.sig.exists())
+                    self.sign_bytes(data)
+                    code, out, err = self.verify()
+                    self.assertEqual((code, out), (2, ""), err)
+                    self.assertIn("not a canonical Evenways schema 1 report", err)
+                    self.sig.unlink()
 
     def test_unsupported_key_algorithm_exits_2(self):
         code, _, err = call("sign", str(self.report), "--key",
@@ -642,6 +723,11 @@ SYNTHETIC = {
                     + sample("job_board", 50, 100), "source"),
     "nobody advanced": ("source,advanced\n" + sample("referral", 0, 6)
                         + sample("job_board", 0, 7), "source"),
+    "all advanced": ("source,advanced\n" + sample("referral", 100, 100)
+                     + sample("job_board", 100, 100), "source"),
+    "near threshold": ("source,advanced\n" + sample("referral", 400, 500)
+                       + sample("job_board", 320, 500), "source"),
+    "all hidden": ("source,advanced\nreferral,0\njob_board,1\n", "source"),
     "small groups": ("source,shift,advanced\n" + sample("referral,day", 4, 6)
                      + sample("referral,night", 1, 2) + sample("job_board,day", 2, 6)
                      + sample("job_board,night", 3, 7), "source", "shift"),
@@ -716,6 +802,14 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("these tests did not find a gap of this size", text)
         self.assertIn("This does not show that the rates are equal.", text)
 
+    def test_interval_boundaries_and_all_suppressed(self):
+        self.assertIn("The whole interval is at or above 0.8.", self.read("all advanced"))
+        self.assertIn("It holds ratios below 0.8 but stays below 1.0.",
+                      self.read("near threshold"))
+        hidden = self.read("all hidden")
+        self.assertIn("These groups are named only.", hidden)
+        self.assertNotIn("The reference is", hidden)
+
     def test_undefined_ratio_is_explained(self):
         text = self.read("nobody advanced")
         self.assertIn("the impact ratio is undefined and the four-fifths threshold does "
@@ -743,6 +837,9 @@ class ReadingTests(unittest.TestCase):
             "not a report": b'{"rows":[]}',
             "row missing a field": json.dumps(
                 {**report, "rows": [{"group": {"g": "A"}, "status": "comparison"}]}).encode(),
+            "reference row has a note": json.dumps(
+                {**report, "rows": [report["rows"][0],
+                                    {**report["rows"][1], "uncertainty": False}]}).encode(),
             "reference is a list": json.dumps(
                 {**report, "rows": [{**row, "reference": [1, 2]}
                                     for row in report["rows"]]}).encode(),
@@ -754,6 +851,9 @@ class ReadingTests(unittest.TestCase):
                 code, out, err = call("report", str(path))
                 self.assertEqual(code, 2)
                 self.assertIn("malformed report", err)
+                self.assertNotIn("FairProof", err)
+                if data.startswith(b'{"'):
+                    self.assertIn("not an Evenways schema 1 report", err)
                 self.assertEqual(out, "")
         code, _, err = call("report", str(good), "--key", "k.pem")
         self.assertEqual(code, 2)
@@ -791,7 +891,8 @@ class WordingGuardTests(unittest.TestCase):
         for word in ["Fair", "fairness", "AUDIT", "audited", "Compliance", "ADMT-ready",
                      "anonymised", "de-identified", "privacy protection", "legally",
                      "lending", "loan", "certified", "certification", "compliant",
-                     "unbiased"]:
+                     "unbiased", "anonymized", "ADMT-READY", "Anonymised",
+                     "bias audit", "independent audit", "legal advice"]:
             self.assertRegex(word, BANNED)
         self.assertIsNone(BANNED.search("Evenways fairproof unfair-ish"))
 
@@ -821,15 +922,35 @@ class WordingGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_PDF, "needs the pdf extra: pip install fairproof[pdf]")
     def test_rendered_pdf_text_uses_no_banned_words(self):
+        self.check_rendered_pdfs(signed=False)
+
+    @unittest.skipUnless(HAS_PDF and HAS_CRYPTO, "needs both pdf and sign extras")
+    def test_signed_pdf_limits_and_wording(self):
+        self.check_rendered_pdfs(signed=True)
+
+    def check_rendered_pdfs(self, signed):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, EPOCH):
+            extra = ()
+            if signed:
+                self.assertEqual(call("keygen", "--out", folder)[0], 0)
+                extra = ("--key", str(Path(folder) / "private.pem"))
             for name, (csv_text, *groups) in SYNTHETIC.items():
                 report = make_report(folder, csv_text, *groups, outcome="advanced",
                                      name=name.replace(" ", "_") + ".json")
                 pdf = Path(folder) / (report.stem + ".pdf")
-                self.assertEqual(call("report", str(report), "--pdf", str(pdf))[0], 0)
+                if signed:
+                    self.assertEqual(call("sign", str(report), *extra)[0], 0)
+                self.assertEqual(call("report", str(report), "--pdf", str(pdf), *extra)[0], 0)
                 text = pdf_text(pdf.read_bytes())
                 with self.subTest(report=name):
                     self.assertIn("Limits", text)
+                    limits = text.split("Limits", 1)[1].split("Signature", 1)[0]
+                    statement = ("Evenways sees only the summary results and cannot confirm "
+                                 "the underlying decisions")
+                    if signed:
+                        self.assertIn(statement, limits)
+                    else:
+                        self.assertNotIn(statement, text)
                     self.assertIsNone(BANNED.search(text), BANNED.search(text))
 
 
