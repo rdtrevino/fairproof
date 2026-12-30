@@ -21,7 +21,7 @@ output or writes local files, makes no network calls, and collects no telemetry.
   PDF generation and signing (`PdfTests`, `PdfSigningTests`), and missing-extra errors.
 - `pyproject.toml` — package metadata (`fairproof`, Python `>=3.10`), core dependencies
   (`numpy>=1.23`, `scipy>=1.10`), optional extras `sign` (`cryptography>=42`) and `pdf`
-  (`reportlab>=4`), and console script entry point `fairproof = "fairproof:main"`.
+  (`reportlab>=4.4.0`), and console script entry point `fairproof = "fairproof:main"`.
 - `README.md` — installation, CLI usage, statistical definitions, signing, reporting,
   and test instructions.
 - `docs/QUICKSTART.md`, `docs/SAMPLE-REPORT.md`, `docs/sample-report-invented-data.pdf`
@@ -29,9 +29,8 @@ output or writes local files, makes no network calls, and collects no telemetry.
 - `examples/screening.csv` — 29-row synthetic hiring screen (`candidate_id`, `advanced`,
   `age_band`, `source`) containing no real people.
 - `.github/owner-paths.txt` — owner-lane path globs enforced by Release Manager's guard.
-- `.github/workflows/ci.yml` — cross-platform GitHub Actions CI workflow (Ubuntu Linux
-  and Windows; macOS is not in GitHub Actions CI because GitHub runners cancelled
-  `macos-latest` and `macos-14` immediately on this repository).
+- `.github/workflows/ci.yml` — cross-platform GitHub Actions CI workflow (Ubuntu Linux,
+  macOS, and Windows).
 - `.gitignore` (ignores `*.pem`, `*.key`, `.venv/`, build artifacts), `.gitattributes`
   (marks `*.pdf` as binary), and `LICENSE` (MIT).
 
@@ -54,9 +53,9 @@ command output in the pull request description:
    All tests must pass. On Linux and macOS, the Unix symlink test
    (`test_keygen_refuses_a_dangling_symlink`) and POSIX `0o600` private-key permission
    check must run without skipping. On Windows without symlink privileges, that symlink
-   test skips locally and is covered by Ubuntu in CI (macOS is not in GitHub Actions CI
-   because GitHub runners cancelled `macos-latest` and `macos-14` immediately on this
-   repository).
+   test skips locally and is covered by Ubuntu and macOS in CI (note: run `52826388873`
+   cancelled `macos-latest` jobs after ~15 minutes due to runner capacity; only
+   `macos-14` was cancelled immediately as unsupported in run `52829475462`).
 3. **Static lint:**
    ```sh
    pyflakes fairproof.py test_fairproof.py
