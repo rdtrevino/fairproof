@@ -29,8 +29,9 @@ output or writes local files, makes no network calls, and collects no telemetry.
 - `examples/screening.csv` — 29-row synthetic hiring screen (`candidate_id`, `advanced`,
   `age_band`, `source`) containing no real people.
 - `.github/owner-paths.txt` — owner-lane path globs enforced by Release Manager's guard.
-- `.github/workflows/ci.yml` — cross-platform GitHub Actions CI workflow (Linux, macOS,
-  Windows).
+- `.github/workflows/ci.yml` — cross-platform GitHub Actions CI workflow (Ubuntu Linux
+  and Windows; macOS is not in GitHub Actions CI because GitHub runners cancelled
+  `macos-latest` and `macos-14` immediately on this repository).
 - `.gitignore` (ignores `*.pem`, `*.key`, `.venv/`, build artifacts), `.gitattributes`
   (marks `*.pdf` as binary), and `LICENSE` (MIT).
 
@@ -53,7 +54,9 @@ command output in the pull request description:
    All tests must pass. On Linux and macOS, the Unix symlink test
    (`test_keygen_refuses_a_dangling_symlink`) and POSIX `0o600` private-key permission
    check must run without skipping. On Windows without symlink privileges, that symlink
-   test skips locally and is covered by Ubuntu/macOS in CI.
+   test skips locally and is covered by Ubuntu in CI (macOS is not in GitHub Actions CI
+   because GitHub runners cancelled `macos-latest` and `macos-14` immediately on this
+   repository).
 3. **Static lint:**
    ```sh
    pyflakes fairproof.py test_fairproof.py
