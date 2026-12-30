@@ -11,15 +11,23 @@ fairproof@lastsetstudio.com.
 The report is a statistical summary of one file of hiring decisions. It is not
 an audit, and nothing here is legal advice.
 
-**[Open the sample PDF](sample-report-invented-data.pdf)**. It is unsigned. It
-shows a SHA-256 checksum of the results file it was made from.
+- **[Open the sample PDF](sample-report-invented-data.pdf)** — unsigned; shows
+  a SHA-256 checksum of the results file it was made from (a bare SHA-256 hash
+  is not a signature).
+- **Try it yourself:** follow the [quickstart](QUICKSTART.md) (which also walks
+  through a 45-row synthetic staffing ATS export,
+  [`examples/staffing-screening.csv`](../examples/staffing-screening.csv)), or
+  see the [README](../README.md) for the full command reference.
 
 ## What the $149 would add
 
 - **The report itself is free.** Anyone who runs the free tool gets this same
   report, including the PDF and the plain-language reading.
-- **The planned $149 version is the same report, issued by Evenways.** A customer
-  you send it to could check that it came from us and has not been changed since.
+- **The planned $149 version is the same report, issued by Evenways with an
+  Ed25519 signature.** A customer you send it to could run `fairproof verify`
+  against Evenways' published public key to check that it came from us and has
+  not been changed since (see
+  [quickstart: verify an issued report](QUICKSTART.md#6-verify-an-issued-report)).
   That needs an issuing key that we have published, and there isn't one yet.
 - **You would send us only the summary results file**, not your file of decisions.
   So we could not confirm that the decisions behind it are complete or correct,
@@ -45,8 +53,9 @@ together.
 
 ## Results table
 
-These are the rows in the PDF. The [quickstart](QUICKSTART.md#4-read-each-column)
-explains each column.
+These are the rows in the PDF. The
+[quickstart](QUICKSTART.md#4-read-each-column-in-plain-language) explains each
+column.
 
 | Group | N | Selected | Rate | Reference | Ratio | &lt;0.8 | Fisher p | 95% ratio interval | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -144,7 +153,9 @@ can reveal hidden counts.
 - **Details:** the report file's name and SHA-256 checksum, the date, the tool
   version, the columns compared and the minimum group size.
 - **Methods:** how each number is worked out.
-- **Signature:** in this sample, a note that the PDF is unsigned.
+- **Signature:** in this sample, a note that the PDF is unsigned. On a signed
+  PDF, this block names the Ed25519 key fingerprint and the `fairproof verify`
+  commands for both the JSON report and the PDF.
 
 ## Make it yourself
 
