@@ -54,11 +54,14 @@ fairproof run decisions.csv --outcome selected --group region
 fairproof run decisions.csv --outcome selected --group region --group channel --json
 ```
 
-Column names must be unique. The command trims surrounding whitespace in values,
-ignores any columns not named by `--outcome` or `--group`, and stops on missing
-group values, invalid outcomes or rows with the wrong number of fields. Repeat
-`--group` to see each column separately and all observed intersections. With
-region and channel, this includes region-by-channel pairs.
+Column names must be unique. The command trims surrounding whitespace in
+headers and values, ignores any columns not named by `--outcome` or `--group`,
+and stops on invalid outcomes, rows with the wrong number of fields, or when no
+rows have all group values present. Rows with a blank group value are excluded
+with a warning printed to stderr, which reduces the denominator (`N`), and the
+command exits `0` as long as at least one complete row remains. Repeat `--group`
+to see each column separately and all observed intersections. With region and
+channel, this includes region-by-channel pairs.
 
 ## Read the results
 
@@ -160,7 +163,7 @@ and what the Fisher p-value means. Suppressed groups are named, with no numbers.
 
 ```sh
 fairproof report report.json                  # print the reading
-fairproof report report.json --pdf report.pdf # write a PDF
+fairproof report report.json --pdf report-unsigned.pdf # write an unsigned PDF
 ```
 
 On the synthetic [`examples/screening.csv`](examples/screening.csv)
@@ -186,11 +189,12 @@ Western European alphabets in group names show as boxes; the JSON keeps them.
 Set `SOURCE_DATE_EPOCH` (seconds since 1970) to fix the date, and the same
 report then gives the same PDF bytes.
 
-To sign the PDF, sign the JSON report first, then pass the same private key
-(the `sign` extra is needed too):
+To sign the PDF, make sure `report.json` is already signed with the same
+private key (using the `fairproof sign report.json --key keys/private.pem`
+command above), then pass that key to `fairproof report` with a new PDF
+filename (the `sign` extra is needed too):
 
 ```sh
-fairproof sign report.json --key keys/private.pem
 fairproof report report.json --pdf report.pdf --key keys/private.pem
 fairproof verify report.pdf --sig report.pdf.sig --pubkey keys/public.pem
 ```

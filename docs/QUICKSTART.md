@@ -75,12 +75,17 @@ hiring decision:
 - **One binary outcome column**, coded `1` for selected (shortlisted, advanced,
   interviewed, offered, hired) and `0` otherwise. If your ATS exports text
   statuses such as `Shortlisted` and `Rejected`, add a helper column in Excel
-  or Sheets (for example `=IF(D2="Shortlisted",1,0)`) before saving as CSV. Any
-  blank or other value stops the run.
+  or Sheets (for example `=IF(D2="Shortlisted",1,0)`) before saving as CSV.
+  Validate your statuses first—a simple formula like that maps `Pending` or
+  blank cells to `0`, so unresolved rows would be silently counted as
+  non-selections unless you filter them out or flag them first. Any blank or
+  other value in the outcome column itself stops the run.
 - **One or more group columns**, such as `age_band`, `source` or `channel`.
-  Every row must have a value; blank cells stop the run. If some records have
-  no group recorded, either filter them intentionally before export or label
-  them explicitly (for example `not_disclosed`).
+  Rows with blank group values are excluded with a warning to stderr
+  (`Excluded N row(s) with missing group values.`), which changes the
+  denominator (`N`)—the run still exits `0` unless no complete rows remain. If
+  some records have no group recorded, either filter them intentionally before
+  export or label them explicitly (for example `not_disclosed`).
 - **Extra columns are ignored.** Columns not passed to `--outcome` or `--group`
   (such as `applicant_id`, `requisition_id` or `stage`) can stay in your export
   without causing errors.
@@ -173,7 +178,7 @@ To save the canonical JSON report and produce a plain-language reading or PDF:
 ```sh
 fairproof run examples/staffing-screening.csv --outcome shortlisted --group age_band --group channel --out staffing-report.json
 fairproof report staffing-report.json
-fairproof report staffing-report.json --pdf staffing-report.pdf
+fairproof report staffing-report.json --pdf staffing-report-unsigned.pdf
 ```
 
 `--pdf` needs the `pdf` extra (`pip install -e ".[pdf]"`). See
